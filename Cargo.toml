@@ -1,0 +1,17 @@
+[package]
+name = "viture-headtrack"
+version = "0.3.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Point this at `crates/pengvin-mod` in your own PengVIn checkout.
+pengvin-mod = { path = "/home/mika/PengVIn/crates/pengvin-mod" }
+
+[profile.release]
+strip = "symbols"
+
+# Builds on its own, wherever the folder sits.
+[workspace]
