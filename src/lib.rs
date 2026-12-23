@@ -32,6 +32,14 @@ const VIEW_SITE_CODE: [u8; 18] = [
 ];
 const VIEW_CALL: usize = 0x00A8_1B24;
 const VIEW_BUILDER: usize = 0x04A2_47E0;
+/// Where the title copies the frame back into its final camera block, and the code around the call.
+const FINAL_SITE: usize = 0x00A8_1BE9;
+const FINAL_SITE_CODE: [u8; 10] = [
+    0x48, 0x8d, 0x4c, 0x24, 0x30, // lea rcx, [rsp+0x30] (the camera frame)
+    0xe8, 0xdd, 0x0f, 0x33, 0x05, // call FINAL_SET
+];
+const FINAL_CALL: usize = 0x00A8_1BEE;
+const FINAL_SET: usize = 0x05DB_2BD0;
 
 /// Outlives the mod: the hooks stay in the title's code until it ends.
 static VIEW: View = View::new();
@@ -131,20 +139,32 @@ impl VitureHeadtrack {
         if !holds(VIEW_SITE, &VIEW_SITE_CODE) {
             return Err("the title's camera code is not what this mod knows; another mod may have changed it".into());
         }
+        if !holds(FINAL_SITE, &FINAL_SITE_CODE) {
+            return Err("the title's final-camera call site is not what this mod knows; another mod may have changed it".into());
+        }
         let user = std::ptr::from_ref(&VIEW) as usize;
         let hooks = host.hooks();
         // SAFETY: a direct call and a routine's entry, both just checked; the callbacks, `VIEW` and
         // its gate last as long as the process, since PengVIn never unloads a mod's library.
-        // Restore the basis in `after` instead of hooking FINAL_SET (0x05DB_2BD0) to avoid
-        // conflicting with PengVIn's Villain Wear camera check.
+        // Hook the call site FINAL_CALL (0x00A8_1BEE) rather than FINAL_SET's entry (0x05DB_2BD0)
+        // so FINAL_SET's bytes stay untouched (avoiding Villain Wear's check), and leave it
+        // ungated so keep_final_clean still runs even if VIEW.gate closes mid-frame.
         let staged = unsafe {
             hooks.stage_call(
                 base + VIEW_CALL,
                 base + VIEW_BUILDER,
                 Some(turn_view),
-                Some(keep_final_clean),
+                None,
                 user,
                 Some(&VIEW.gate),
+                false,
+            ) && hooks.stage_call(
+                base + FINAL_CALL,
+                base + FINAL_SET,
+                Some(keep_final_clean),
+                None,
+                user,
+                None,
                 false,
             )
         };
@@ -276,6 +296,7 @@ impl NativeMod for VitureHeadtrack {
         match action {
             WatchdogAction::None => {}
             WatchdogAction::Start { took_over_external } => {
+                *bridge_config = BridgeConfig::resolve(Path::new(self.host.data_dir()));
                 self.start_bridge(link, bridge_config, took_over_external);
             }
             WatchdogAction::Restart { first_in_outage } => {
@@ -287,8 +308,13 @@ impl NativeMod for VitureHeadtrack {
                 }
             }
             WatchdogAction::Stop => {
+                let was_running = link.bridge_running();
                 link.stop_bridge();
-                self.log(LogLevel::Info, "auto-start bridge disabled; stopped managed viture_udp_bridge");
+                if was_running {
+                    self.log(LogLevel::Info, "auto-start bridge disabled; stopped managed viture_udp_bridge");
+                } else {
+                    self.log(LogLevel::Info, "auto-start bridge disabled; cleared bridge error state");
+                }
             }
         }
 

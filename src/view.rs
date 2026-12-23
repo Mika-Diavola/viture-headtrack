@@ -109,7 +109,8 @@ fn to_bits([[a, b, c], [d, e, f], [g, h, i]]: Basis) -> Bits {
 unsafe fn frame(regs: *mut Regs) -> Option<*mut u32> {
     let frame = unsafe { regs.as_ref() }?.rcx as *mut u32;
     // The title copies frames with aligned 16-byte moves.
-    (!frame.is_null() && (frame as usize).is_multiple_of(16)).then_some(frame)
+    let addr = frame as usize;
+    (addr >= 0x1_0000 && addr.is_multiple_of(16)).then_some(frame)
 }
 
 /// # Safety
@@ -277,5 +278,29 @@ mod tests {
             assert_eq!(view.gate.load(Relaxed), open);
             assert_eq!(view.head(), head);
         }
+    }
+
+    #[test]
+    fn clobbered_rcx_values_are_safely_ignored() {
+        let view = View::new();
+        view.set(head(15.0));
+        let mut frame = Frame::level();
+        call(turn_view, &view, &mut frame);
+        let turned = frame;
+
+        // Volatile/clobbered rcx values (flag byte, rejected-frame counts incl. 0x10,
+        // and unaligned pointers) must never be dereferenced or disturb the saved basis.
+        let user = std::ptr::from_ref(&view) as usize;
+        for bad in [0u64, 1, 0x10, 0x20, 0x100, std::ptr::from_mut(&mut frame) as u64 + 4] {
+            let mut regs = Regs { rcx: bad, ..Regs::default() };
+            let before = Regs { ..regs };
+            unsafe { keep_final_clean(user, &mut regs) };
+            assert!(regs == before, "registers are left alone for rcx={bad:#x}");
+        }
+        assert_eq!(frame, turned);
+
+        // Valid frame pointer in rcx still restores the title's clean basis.
+        call(keep_final_clean, &view, &mut frame);
+        assert_eq!(frame, Frame::level());
     }
 }

@@ -332,7 +332,7 @@ try:
                 last_rc = None
                 repeat_exits = 0
             else:
-                backoff = min(backoff * 2.0, 30.0)
+                backoff = min(backoff * 2.0, 10.0)
             next_spawn = time.monotonic() + backoff
             if rc != last_rc:
                 emit(f'BRIDGE:exited rc={rc} retry_in={backoff:.1f}s')
@@ -727,7 +727,7 @@ impl Watchdog {
             self.mode = WatchdogMode::Disabled;
             self.last_action_at = None;
             self.silent_attempts = 0;
-            return if !was_disabled && s.bridge_running { WatchdogAction::Stop } else { WatchdogAction::None };
+            return if !was_disabled && (s.bridge_running || s.bridge_fatal) { WatchdogAction::Stop } else { WatchdogAction::None };
         }
         if self.mode == WatchdogMode::Disabled {
             self.mode = WatchdogMode::Probing;
@@ -1062,5 +1062,9 @@ mod tests {
         );
         // Disabling stops managed bridge.
         assert_eq!(wd.update(t0 + Duration::from_secs(34), snap(false, false, true, true, false, false, false)), WatchdogAction::Stop);
+        // Disabling after a fatal error (even with no running process) emits Stop to clear bridge_fatal.
+        assert_eq!(wd.update(t0 + Duration::from_secs(35), snap(true, false, false, false, true, false, false)), WatchdogAction::None);
+        assert_eq!(wd.update(t0 + Duration::from_secs(36), snap(false, false, false, false, true, false, false)), WatchdogAction::Stop);
+        assert_eq!(wd.update(t0 + Duration::from_secs(37), snap(false, false, false, false, true, false, false)), WatchdogAction::None);
     }
 }

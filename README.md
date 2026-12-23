@@ -2,7 +2,7 @@
   <img src="image.png" alt="viture-headtrack" width="240" />
 </p>
 
-# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.1)
+# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.2)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
@@ -14,29 +14,23 @@ Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, a
 
 ## Release Artifact
 
-Download `viture-headtrack-v0.3.1.tar.gz` from this repository's **Releases** page.
+Download `viture-headtrack-v0.3.2.tar.gz` from this repository's **Releases** page.
 
 | Field | Value |
 |---|---|
-| **Archive** | `viture-headtrack-v0.3.1.tar.gz` |
-| **Size** | `256K` |
-| **SHA-256** | `e6d43f45b3355a4f1575a1941db9529a78599f060b9d12351a3677c388333efe` |
-| **Mod binary** | `libviture_headtrack.so` (`480,184` bytes, `x86_64` Linux) |
+| **Archive** | `viture-headtrack-v0.3.2.tar.gz` |
+| **SHA-256** | Listed in the GitHub Release notes (alongside archive size) |
+| **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux, built from tag `v0.3.2`) |
 
 ### Archive Contents
 
 ```text
 viture-headtrack/
-├── Cargo.lock
-├── Cargo.toml
+├── LICENSE
+├── README.md
 ├── libviture_headtrack.so
 ├── mod.toml
-├── viture_udp_bridge.c
-└── src/
-    ├── lib.rs
-    ├── link.rs
-    ├── math.rs
-    └── view.rs
+└── viture_udp_bridge.c
 ```
 
 ---
@@ -108,17 +102,17 @@ If any command says `command not found`, run the line for your Linux distro and 
 
 ### Step 3: Install the Mod into PengVIn
 
-Assuming you downloaded `viture-headtrack-v0.3.1.tar.gz` into `~/Downloads`:
+Assuming you downloaded `viture-headtrack-v0.3.2.tar.gz` into `~/Downloads`:
 
-1. Verify the download checksum:
+1. Verify the download checksum against the SHA-256 published in the **v0.3.2** GitHub Release notes:
    ```bash
    cd ~/Downloads
-   echo "e6d43f45b3355a4f1575a1941db9529a78599f060b9d12351a3677c388333efe  viture-headtrack-v0.3.1.tar.gz" | sha256sum -c
+   sha256sum viture-headtrack-v0.3.2.tar.gz
    ```
 2. Extract it into PengVIn's mods folder *(skip if PengVIn's mod loader/discovery already installed it)*:
    ```bash
    mkdir -p ~/.local/share/PengVIn/mods
-   tar -xzf ~/Downloads/viture-headtrack-v0.3.1.tar.gz -C ~/.local/share/PengVIn/mods/
+   tar -xzf ~/Downloads/viture-headtrack-v0.3.2.tar.gz -C ~/.local/share/PengVIn/mods/
    ```
    *(In a graphical file manager, press `Ctrl+H` to view hidden folders like `.local`.)*
 3. Check that there are **no older duplicate** `Viture-Headtracking` or `Viture-Headtracking-Test` folders sitting next to it:
@@ -127,7 +121,7 @@ Assuming you downloaded `viture-headtrack-v0.3.1.tar.gz` into `~/Downloads`:
    ls -la ~/.local/share/PengVIn/mods/viture-headtrack/
    ```
 
-- **Verify:** `sha256sum -c` prints `OK`, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `Cargo.toml`, `Cargo.lock`, `viture_udp_bridge.c`, and `src/`.
+- **Verify:** The SHA-256 matches the Release notes, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `viture_udp_bridge.c`, `README.md`, and `LICENSE`.
 
 ---
 
@@ -174,7 +168,7 @@ Unplug your VITURE glasses and plug them back in, then run:
 lsusb | grep -i 35ca
 ```
 
-- **Verify:** At least one line containing `35ca:` appears. *(On minimal non-systemd distros where `TAG+="uaccess"` does not grant access, replace `MODE="0660", TAG+="uaccess"` with `MODE="0660"` only if needed.)*
+- **Verify:** At least one line containing `35ca:` appears. *(On minimal non-systemd distros where `TAG+="uaccess"` does not grant access, replace `TAG+="uaccess"` with `GROUP="plugdev"` and add your user to `plugdev`, or use an equivalent device group on your distro.)*
 
 ---
 
@@ -257,7 +251,6 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 ## Known Limitations
 
 - **Exact game build:** Only supports **title build `1.0.2.1`**.
-- **Bridge startup deadzone (`viture_udp_bridge.c`):** The C bridge currently applies a `1.5°` deadzone relative to its startup pose (`zero_yaw` / `zero_pitch`) before sending UDP packets, and passes raw `roll` through. Lowering the mod's Deadzone slider below `1.5°` will not remove that inner filter unless you edit those two `if (fabsf(...))` lines in `viture_udp_bridge.c` and recompile.
 - **Keepalive behavior:** While still, the bridge sends a pose update at least every 4th IMU callback so the connection stays alive.
 - **Prebuilt `.so` compatibility:** `libviture_headtrack.so` was compiled on `x86_64` Bazzite. Older Linux distributions with an older `glibc` (or different PengVIn ABI) may need to rebuild it from source.
 
@@ -268,12 +261,13 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 If your distro fails to load the prebuilt `libviture_headtrack.so` (for example due to a `glibc` version mismatch), or if you edit `src/`:
 
 ```bash
-cd ~/.local/share/PengVIn/mods/viture-headtrack
-cargo build --release
-cp target/release/libviture_headtrack.so ./libviture_headtrack.so
+git clone --branch v0.3.2 https://github.com/Mika-Diavola/viture-headtrack.git
+cd viture-headtrack
+cargo build --release --locked
+cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-headtrack/libviture_headtrack.so
 ```
 
-*(Requires Rust/Cargo and access to the `pengvin-mod` dependency specified in `Cargo.toml`.)*
+*(Uses the vendored `pengvin-mod` crate and pinned `rust-toolchain.toml`.)*
 
 ---
 
