@@ -1,4 +1,6 @@
-![viture-headtrack](image.png)
+<p align="center">
+  <img src="image.png" alt="viture-headtrack" width="240" />
+</p>
 
 # VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.1)
 
