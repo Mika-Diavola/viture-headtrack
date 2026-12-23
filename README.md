@@ -1,3 +1,5 @@
+![viture-headtrack](image.png)
+
 # VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.1)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
