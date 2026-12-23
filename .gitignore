@@ -1,0 +1,6 @@
+target/
+bridge.conf
+*.sock
+*.so
+viture_udp_bridge
+viture_one_linux_sdk_*/
