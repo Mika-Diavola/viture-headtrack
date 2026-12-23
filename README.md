@@ -6,7 +6,7 @@
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
-Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, automatically launches and reconnects the bundled-source UDP bridge (`viture_udp_bridge.c`), handles USB unplug/replug recovery, and gives you live controls for sensitivity, deadzone, axis inversion, and **Ctrl+F9** drift recentering.
+Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, automatically launches and reconnects the bundled-source UDP bridge (`viture_udp_bridge.c`), handles USB unplug/replug recovery, and gives you live controls for sensitivity, deadzone, axis inversion, and **Ctrl+F9** drift recentering (remappable in-Game).
 
 > **Important:** This release includes the compiled mod (`libviture_headtrack.so`) and the bridge source code (`viture_udp_bridge.c`). It does **not** include VITURE's proprietary Linux SDK—you will download that separately from VITURE in Step 2 (free).
 
