@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="image.png" alt="viture-headtrack" width="240" />
+  <img src="icon.png" alt="viture-headtrack" width="240" />
 </p>
 
-# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.3)
+# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.4)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
@@ -14,22 +14,22 @@ Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, a
 
 ## Release Artifact
 
-Download `viture-headtrack-v0.3.3.tar.gz` from this repository's **Releases** page.
+Install directly from **PengVIn's Mod Browser** (recommended), or download `viture-headtrack-v0.3.4.tar.gz` from this repository's **Releases** page.
 
 | Field | Value |
 |---|---|
-| **Archive** | `viture-headtrack-v0.3.3.tar.gz` |
+| **Archive** | `viture-headtrack-v0.3.4.tar.gz` |
 | **SHA-256** | Listed in the GitHub Release notes (alongside archive size) |
-| **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux, built from tag `v0.3.3`) |
+| **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux, built from tag `v0.3.4`) |
 
 ### Archive Contents
 
 ```text
 viture-headtrack/
+├── 70-viture.rules
 ├── LICENSE
 ├── README.md
 ├── icon.png
-├── image.png
 ├── libviture_headtrack.so
 ├── mod.toml
 └── viture_udp_bridge.c
@@ -104,17 +104,19 @@ If any command says `command not found`, run the line for your Linux distro and 
 
 ### Step 3: Install the Mod into PengVIn
 
-Assuming you downloaded `viture-headtrack-v0.3.3.tar.gz` into `~/Downloads`:
+> **Recommended:** Install **VITURE Headtrack** directly from **PengVIn's Mod Browser** and enable it—then skip to **Step 4**. The commands below are only for manual/offline installs.
 
-1. Verify the download checksum against the SHA-256 published in the **v0.3.3** GitHub Release notes:
+Assuming you downloaded `viture-headtrack-v0.3.4.tar.gz` into `~/Downloads`:
+
+1. Verify the download checksum against the SHA-256 published in the **v0.3.4** GitHub Release notes:
    ```bash
    cd ~/Downloads
-   sha256sum viture-headtrack-v0.3.3.tar.gz
+   sha256sum viture-headtrack-v0.3.4.tar.gz
    ```
-2. Extract it into PengVIn's mods folder *(skip if PengVIn's mod loader/discovery already installed it)*:
+2. Extract it into PengVIn's mods folder *(manual/offline fallback only)*:
    ```bash
    mkdir -p ~/.local/share/PengVIn/mods
-   tar -xzf ~/Downloads/viture-headtrack-v0.3.3.tar.gz -C ~/.local/share/PengVIn/mods/
+   tar -xzf ~/Downloads/viture-headtrack-v0.3.4.tar.gz -C ~/.local/share/PengVIn/mods/
    ```
    *(In a graphical file manager, press `Ctrl+H` to view hidden folders like `.local`.)*
 3. Check that there are **no older duplicate** `Viture-Headtracking` or `Viture-Headtracking-Test` folders sitting next to it:
@@ -123,7 +125,7 @@ Assuming you downloaded `viture-headtrack-v0.3.3.tar.gz` into `~/Downloads`:
    ls -la ~/.local/share/PengVIn/mods/viture-headtrack/
    ```
 
-- **Verify:** The SHA-256 matches the Release notes, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `viture_udp_bridge.c`, `README.md`, `LICENSE`, `icon.png`, and `image.png`.
+- **Verify:** The SHA-256 matches the Release notes, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `viture_udp_bridge.c`, `README.md`, `LICENSE`, `70-viture.rules`, and `icon.png`.
 
 ---
 
@@ -152,19 +154,15 @@ LD_LIBRARY_PATH="$HOME/viture-sdk/viture_one_linux_sdk_1.0.7/libs" ldd ~/viture-
 
 ### Step 5: Allow USB Access to the Glasses (udev Rule)
 
-Linux blocks normal user apps from opening USB/HID glasses directly. Add a `udev` rule for VITURE's USB vendor ID (`35ca`), reload rules, then **physically unplug and replug** the glasses:
+Linux blocks normal user apps from opening USB/HID glasses directly. Install the bundled `70-viture.rules` once with a single command:
 
 ```bash
-sudo tee /etc/udev/rules.d/70-viture.rules > /dev/null << 'EOF'
-SUBSYSTEM=="usb", ACTION=="add", ATTRS{idVendor}=="35ca", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="35ca", MODE="0660", TAG+="uaccess"
-EOF
-sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo install -m 0644 ~/.local/share/PengVIn/mods/viture-headtrack/70-viture.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger --action=add --subsystem-match=usb --subsystem-match=hidraw
 ```
 
-*(When `sudo` prompts for your password, nothing appears as you type—just type it and press Enter.)*
+*(If your PengVIn mods directory is in a custom location, the mod log prints the exact command with your path. When `sudo` prompts for your password, nothing appears as you type—just type it and press Enter. On **SteamOS**, run `passwd` first if no `sudo` password is set, and re-run this command after major OS updates.)*
 
-Unplug your VITURE glasses and plug them back in, then run:
+Most setups pick up the rule immediately without replugging; if permissions are still denied, **physically unplug and replug** the glasses. Confirm the glasses are visible:
 
 ```bash
 lsusb | grep -i 35ca
@@ -220,6 +218,20 @@ All options are exposed inside PengVIn's mod configuration menu:
 
 ---
 
+## Alternative: Using XRLinuxDriver (OpenTrack UDP)
+
+If you already run [XRLinuxDriver](https://github.com/wheaney/XRLinuxDriver), you can skip downloading the VITURE SDK, compiling `viture_udp_bridge.c`, and adding `70-viture.rules`:
+
+```bash
+xr_driver_cli --opentrack-app
+```
+
+- `viture-headtrack` accepts OpenTrack 48-/52-byte little-endian UDP pose packets on `127.0.0.1:4242` automatically.
+- When `/dev/shm/xr_driver_state` is freshly updated and reports a connected VITURE device, the mod waits instead of launching its own `viture_udp_bridge`.
+- That command switches XRLinuxDriver to external-only output (pausing its mouse mode); run `xr_driver_cli --disable-external` to turn external mode off.
+
+---
+
 ## Custom Bridge or SDK Paths (Optional)
 
 If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere other than `~/viture-sdk/`, override paths using this priority order (highest to lowest):
@@ -263,7 +275,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 If your distro fails to load the prebuilt `libviture_headtrack.so` (for example due to a `glibc` version mismatch), or if you edit `src/`:
 
 ```bash
-git clone --branch v0.3.3 https://github.com/Mika-Diavola/viture-headtrack.git
+git clone --branch v0.3.4 https://github.com/Mika-Diavola/viture-headtrack.git
 cd viture-headtrack
 cargo build --release --locked
 cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-headtrack/libviture_headtrack.so
@@ -284,8 +296,9 @@ cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-head
 | `init() -> 0` or bridge keeps exiting (Step 6) | Re-apply the `udev` rule (Step 5), reload, physically unplug/replug the glasses, and verify you are using a USB-C data port (not charge-only). |
 | `auto-bridge stopped: bridge binary not found or not executable` | Re-run Step 4 or verify `chmod +x ~/viture-sdk/viture_udp_bridge` (or your `VITURE_BRIDGE_BIN` / `bridge.conf` path). |
 | `SDK libs folder not found near ...` | Check Step 2 or set `VITURE_SDK_LIBS` / `bridge.conf` `libs = ...`. |
-| `cannot listen on UDP 127.0.0.1:4242` | Close OpenTrack or any leftover process holding UDP port `4242`. |
-| `UDP 4242 is off, python3 could not be started` | Install `python3` (Step 1) and keep `network = true` in `mod.toml`. |
+| `cannot listen on UDP 127.0.0.1:4242` | Close any other app holding UDP port `4242`; the mod retries automatically in the background (`5s–30s` backoff) once the port frees up. |
+| `UDP 4242 could not start yet` | Install `python3` (Step 1) and keep `network = true` in `mod.toml`; the mod keeps retrying in the background. |
+| Toast: `VITURE USB access is blocked` | Copy and run the single `sudo install … 70-viture.rules …` command printed in the mod log (unplug/replug as fallback). |
 | `viture_udp_bridge exited (rc=<n> retry_in=<t>s)` | Read the `viture_udp_bridge:` warning lines directly above it in the log (usually missing `.so` libs or USB permissions). |
 | `libviture_headtrack.so` fails to load (`GLIBC` / symbol error) | Rebuild locally using the section above. |
 | Mod works at first then behaves weirdly after an update | Confirm no duplicate `Viture-Headtracking*` folder exists in `~/.local/share/PengVIn/mods/`. |

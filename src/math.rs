@@ -45,11 +45,38 @@ impl Angles {
     }
 }
 
-/// `yaw,pitch,roll` in degrees, as the bridge sends it. Anything after the third is ignored.
+/// Parses `yaw,pitch,roll` text in degrees, or an OpenTrack UDP packet (6 little-endian `f64`
+/// values: `x, y, z, yaw, pitch, roll`, optionally followed by a `u32` frame number).
 pub fn parse(packet: &[u8]) -> Option<Angles> {
+    parse_text(packet).or_else(|| parse_opentrack(packet))
+}
+
+fn parse_text(packet: &[u8]) -> Option<Angles> {
     let mut fields = std::str::from_utf8(packet).ok()?.trim().split(',');
     let mut next = || fields.next()?.trim().parse::<f32>().ok();
     let angles = Angles { yaw: next()?, pitch: next()?, roll: next()? };
+    angles.is_finite().then_some(angles)
+}
+
+fn parse_opentrack(packet: &[u8]) -> Option<Angles> {
+    if !matches!(packet.len(), 48 | 52) {
+        return None;
+    }
+    // Reject printable ASCII payloads so malformed long text cannot decode as floats.
+    if packet.iter().all(|&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)) {
+        return None;
+    }
+    let at = |i: usize| {
+        let bytes: [u8; 8] = packet[i * 8..i * 8 + 8].try_into().ok()?;
+        let val = f64::from_le_bytes(bytes);
+        val.is_finite().then_some(val)
+    };
+    let (_x, _y, _z) = (at(0)?, at(1)?, at(2)?);
+    let (yaw, pitch, roll) = (at(3)?, at(4)?, at(5)?);
+    if yaw.abs() > 720.0 || pitch.abs() > 720.0 || roll.abs() > 720.0 {
+        return None;
+    }
+    let angles = Angles { yaw: yaw as f32, pitch: pitch as f32, roll: roll as f32 };
     angles.is_finite().then_some(angles)
 }
 
@@ -367,5 +394,33 @@ mod tests {
         let mut t = Tracker::default();
         t.step(Some(angles(f32::MIN, 0.0, 0.0)), 0.016, &PLAIN);
         assert!(t.step(Some(angles(f32::MAX, 0.0, 0.0)), 0.016, &PLAIN).is_finite());
+    }
+
+    #[test]
+    fn opentrack_packets_are_parsed_and_bad_ones_rejected() {
+        let pack6 = |vals: [f64; 6]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(52);
+            for v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+
+        let p48 = pack6([1.25, -2.5, 3.0, -12.5, 4.25, 1.5]);
+        assert_eq!(super::parse(&p48), Some(angles(-12.5, 4.25, 1.5)));
+
+        let mut p52 = pack6([0.0, 0.0, 0.0, 30.0, -15.0, 2.0]);
+        p52.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(super::parse(&p52), Some(angles(30.0, -15.0, 2.0)));
+
+        let nan = pack6([0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0]);
+        assert_eq!(super::parse(&nan), None);
+
+        let huge = pack6([0.0, 0.0, 0.0, 1000.0, 0.0, 0.0]);
+        assert_eq!(super::parse(&huge), None);
+
+        assert_eq!(super::parse(&[b' '; 48]), None);
+        assert_eq!(super::parse(&[b'x'; 48]), None);
+        assert_eq!(super::parse(&p48[..47]), None);
     }
 }

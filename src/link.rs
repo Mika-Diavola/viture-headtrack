@@ -48,6 +48,14 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 const SUPERVISOR_RETRY: Duration = Duration::from_secs(10);
 /// Maximum buffered supervisor/SDK log lines waiting for `tick()`.
 const MAX_EVENTS: usize = 32;
+/// Initial and maximum backoff when retrying the UDP relay after bind/spawn failure.
+const RELAY_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const RELAY_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Shared-memory status written by XRLinuxDriver and maximum age before treating it as stale.
+pub const XR_DRIVER_STATE_PATH: &str = "/dev/shm/xr_driver_state";
+const XR_STATE_MAX_AGE: Duration = Duration::from_secs(10);
+const XR_STATE_MAX_BYTES: u64 = 65_536;
+const VITURE_VID: &str = "35ca";
 
 /// Passes datagrams from 127.0.0.1:`argv[1]` to the Unix socket `argv[2]` until its input, a pipe
 /// only this process holds the other end of, closes: with the mod, or with the title if it dies.
@@ -60,6 +68,11 @@ except OSError as e:
     sys.exit(f'cannot listen on UDP 127.0.0.1:{sys.argv[1]}: {e.strerror}')
 out = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 out.setblocking(False)
+try:
+    sys.stderr.write('RELAY:ready\n')
+    sys.stderr.flush()
+except OSError:
+    pass
 while True:
     ready = select.select([udp, sys.stdin.fileno()], [], [])[0]
     if sys.stdin.fileno() in ready:
@@ -424,7 +437,12 @@ pub enum BridgeEvent {
 #[derive(Default)]
 struct Shared {
     supervisor_gen: std::sync::atomic::AtomicU64,
+    relay_gen: std::sync::atomic::AtomicU64,
     stop: AtomicBool,
+    relay_ready: AtomicBool,
+    relay_ended: AtomicBool,
+    relay_had_failure: AtomicBool,
+    relay_recovered: AtomicBool,
     bridge_alive: AtomicBool,
     bridge_fatal: AtomicBool,
     bridge_spawned: AtomicBool,
@@ -540,22 +558,79 @@ impl Link {
         port: u16,
         start: impl FnOnce(&[&str], BorrowedFd<'_>) -> io::Result<E>,
     ) -> io::Result<()> {
-        let Some(path) = self.path.to_str() else {
+        let Some(path) = self.path.to_str().map(str::to_owned) else {
             return Err(io::Error::new(ErrorKind::InvalidInput, "the socket's path is not UTF-8"));
         };
+        self.stop_relay();
+        let gen = self.shared.relay_gen.fetch_add(1, AcqRel).wrapping_add(1);
         let (theirs, ours) = io::pipe()?;
-        let mut errors = start(&["python3", "-I", "-S", "-c", RELAY, &port.to_string(), path], theirs.as_fd())?;
+        let errors = match start(&["python3", "-I", "-S", "-c", RELAY, &port.to_string(), &path], theirs.as_fd()) {
+            Ok(errors) => errors,
+            Err(err) => {
+                self.shared.relay_had_failure.store(true, Release);
+                return Err(err);
+            }
+        };
         self.relay = Some(ours);
         let shared = self.shared.clone();
         // Not joined: it ends when the relay does, and touches nothing of the host's.
         std::thread::Builder::new().name("viture-relay".into()).spawn(move || {
             let mut said = Vec::new();
-            let _ = errors.read_to_end(&mut said);
-            if !shared.stop.load(Acquire) {
-                *lock(&shared.trouble) = Some(String::from_utf8_lossy(&said).trim().to_owned());
+            for line in BufReader::new(errors).lines() {
+                match line {
+                    Ok(line) => {
+                        if shared.stop.load(Acquire) || shared.relay_gen.load(Acquire) != gen {
+                            return;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed == "RELAY:ready" {
+                            shared.relay_ready.store(true, Release);
+                            if shared.relay_had_failure.swap(false, AcqRel) {
+                                shared.relay_recovered.store(true, Release);
+                            }
+                        } else if !trimmed.is_empty() {
+                            said.push(trimmed.to_owned());
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if shared.relay_gen.load(Acquire) == gen && !shared.stop.load(Acquire) {
+                shared.relay_ready.store(false, Release);
+                shared.relay_had_failure.store(true, Release);
+                *lock(&shared.trouble) = Some(said.join("\n"));
+                shared.relay_ended.store(true, Release);
             }
         })?;
         Ok(())
+    }
+
+    /// Closes any running relay pipe without clearing prior failure history (for recovery logs).
+    pub fn stop_relay(&mut self) {
+        self.shared.relay_gen.fetch_add(1, AcqRel);
+        self.relay = None;
+        self.shared.relay_ready.store(false, Release);
+        self.shared.relay_ended.store(false, Release);
+    }
+
+    pub fn relay_running(&self) -> bool {
+        self.relay.is_some()
+    }
+
+    pub fn relay_ready(&self) -> bool {
+        self.shared.relay_ready.load(Acquire)
+    }
+
+    pub fn poll_relay_ended(&mut self) -> bool {
+        if self.shared.relay_ended.swap(false, AcqRel) {
+            self.relay = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn take_relay_recovered(&self) -> bool {
+        self.shared.relay_recovered.swap(false, AcqRel)
     }
 
     /// Starts the bridge supervisor with `start`, launching `config.binary` on the host with
@@ -693,10 +768,172 @@ pub enum WatchdogAction {
     Stop,
 }
 
+/// Exponential backoff schedule for retrying the UDP 4242 relay after failure.
+#[derive(Debug)]
+pub struct RelayRetry {
+    next_try: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Default for RelayRetry {
+    fn default() -> Self {
+        Self { next_try: None, backoff: RELAY_RETRY_INITIAL }
+    }
+}
+
+impl RelayRetry {
+    pub fn on_failed(&mut self, now: Instant) -> Duration {
+        let wait = self.backoff;
+        self.next_try = Some(now + wait);
+        self.backoff = (self.backoff * 2).min(RELAY_RETRY_MAX);
+        wait
+    }
+
+    pub fn on_ready(&mut self) {
+        self.next_try = None;
+        self.backoff = RELAY_RETRY_INITIAL;
+    }
+
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.next_try.is_some_and(|at| now >= at)
+    }
+}
+
+/// Parses XRLinuxDriver shared-memory `key=value` state for an active VITURE device.
+pub fn xr_driver_has_viture(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let Some((k, v)) = raw.split_once('=') else {
+            return false;
+        };
+        matches!(k.trim(), "connected_device_brand" | "connected_device_model")
+            && v.trim().to_ascii_lowercase().contains("viture")
+    })
+}
+
+/// Returns true if `path` exists, was updated recently, and lists a connected VITURE device.
+pub fn xr_driver_viture_active(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > XR_STATE_MAX_BYTES {
+        return false;
+    }
+    let fresh = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age <= XR_STATE_MAX_AGE);
+    if !fresh {
+        return false;
+    }
+    std::fs::read_to_string(path).is_ok_and(|text| xr_driver_has_viture(&text))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbStatus {
+    NotFound,
+    PermissionDenied,
+    Accessible,
+}
+
+fn is_permission_denied(path: &Path) -> bool {
+    matches!(
+        std::fs::OpenOptions::new().read(true).write(true).open(path),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied
+    )
+}
+
+fn probe_sys_usb(sys_usb: &Path, dev_usb: &Path) -> UsbStatus {
+    let Ok(entries) = std::fs::read_dir(sys_usb) else {
+        return UsbStatus::NotFound;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(vendor) = std::fs::read_to_string(dir.join("idVendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case(VITURE_VID) {
+            continue;
+        }
+        found = true;
+        let bus = std::fs::read_to_string(dir.join("busnum")).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        let dev = std::fs::read_to_string(dir.join("devnum")).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        if let (Some(bus), Some(dev)) = (bus, dev) {
+            let node = dev_usb.join(format!("{bus:03}")).join(format!("{dev:03}"));
+            if node.exists() && is_permission_denied(&node) {
+                return UsbStatus::PermissionDenied;
+            }
+        }
+    }
+    if found { UsbStatus::Accessible } else { UsbStatus::NotFound }
+}
+
+fn probe_hidraw(sys_hidraw: &Path, dev_dir: &Path) -> UsbStatus {
+    let Ok(entries) = std::fs::read_dir(sys_hidraw) else {
+        return UsbStatus::NotFound;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("device").join("uevent")) else {
+            continue;
+        };
+        let is_viture = text.lines().any(|line| {
+            line.strip_prefix("HID_ID=").is_some_and(|val| {
+                let mut parts = val.trim().split(':');
+                let _bus = parts.next();
+                parts.next().is_some_and(|vid| vid.trim_start_matches('0').eq_ignore_ascii_case(VITURE_VID))
+            })
+        });
+        if !is_viture {
+            continue;
+        }
+        found = true;
+        let node = dev_dir.join(entry.file_name());
+        if node.exists() && is_permission_denied(&node) {
+            return UsbStatus::PermissionDenied;
+        }
+    }
+    if found { UsbStatus::Accessible } else { UsbStatus::NotFound }
+}
+
+fn probe_usb_at(sys_usb: &Path, dev_usb: &Path, sys_hidraw: &Path, dev_dir: &Path) -> UsbStatus {
+    let usb = probe_sys_usb(sys_usb, dev_usb);
+    let hid = probe_hidraw(sys_hidraw, dev_dir);
+    if usb == UsbStatus::PermissionDenied || hid == UsbStatus::PermissionDenied {
+        UsbStatus::PermissionDenied
+    } else if usb == UsbStatus::Accessible || hid == UsbStatus::Accessible {
+        UsbStatus::Accessible
+    } else {
+        UsbStatus::NotFound
+    }
+}
+
+/// Inspects `/sys` and `/dev` (without claiming any interface) to diagnose missing or blocked glasses.
+pub fn probe_viture_usb() -> UsbStatus {
+    probe_usb_at(
+        Path::new("/sys/bus/usb/devices"),
+        Path::new("/dev/bus/usb"),
+        Path::new("/sys/class/hidraw"),
+        Path::new("/dev"),
+    )
+}
+
+/// Builds the single-command `udev` install line pointing at the mod's bundled `70-viture.rules`.
+pub fn udev_install_command(mod_dir: &str) -> String {
+    let rules = if mod_dir.trim().is_empty() {
+        "~/.local/share/PengVIn/mods/viture-headtrack/70-viture.rules".to_owned()
+    } else {
+        let path = Path::new(mod_dir.trim()).join("70-viture.rules");
+        let escaped = path.to_string_lossy().replace('\'', "'\\''");
+        format!("'{escaped}'")
+    };
+    format!(
+        "sudo install -m 0644 {rules} /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger --action=add --subsystem-match=usb --subsystem-match=hidraw"
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BridgeSnapshot {
     pub auto_bridge: bool,
     pub pose_present: bool,
+    pub xr_driver_active: bool,
     pub bridge_running: bool,
     pub bridge_alive: bool,
     pub bridge_fatal: bool,
@@ -760,6 +997,9 @@ impl Watchdog {
 
         match self.mode {
             WatchdogMode::Probing => {
+                if s.xr_driver_active {
+                    return WatchdogAction::None;
+                }
                 if now.saturating_duration_since(self.started_at) >= PROBE_WAIT {
                     self.mode = WatchdogMode::Managed;
                     self.last_action_at = Some(now);
@@ -768,6 +1008,9 @@ impl Watchdog {
                 WatchdogAction::None
             }
             WatchdogMode::External => {
+                if s.xr_driver_active {
+                    return WatchdogAction::None;
+                }
                 if self.last_pose_at.is_some_and(|at| now.saturating_duration_since(at) >= EXTERNAL_TAKEOVER_WAIT) {
                     self.mode = WatchdogMode::Managed;
                     self.last_action_at = Some(now);
@@ -1019,6 +1262,7 @@ mod tests {
         let snap = |auto, pose, running, alive, fatal, spawned, ended| BridgeSnapshot {
             auto_bridge: auto,
             pose_present: pose,
+            xr_driver_active: false,
             bridge_running: running,
             bridge_alive: alive,
             bridge_fatal: fatal,
@@ -1079,5 +1323,142 @@ mod tests {
         assert!(shared.bridge_alive.load(Acquire));
         handle_bridge_line(&shared, "BRIDGE:exited_quiet rc=1 retry_in=2.0s");
         assert!(!shared.bridge_alive.load(Acquire));
+    }
+
+    #[test]
+    fn relay_retries_after_port_is_freed() {
+        let dir = folder("relay-retry");
+        let mut link = Link::open(dir.join(SOCKET)).unwrap();
+        let holder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let mut first = None;
+        link.start_relay(port, |argv, input| spawn(&mut first, argv, input)).unwrap();
+        let why = until(|| link.trouble());
+        assert!(why.contains("Address already in use"), "{why}");
+        until(|| link.poll_relay_ended().then_some(()));
+        assert!(!first.unwrap().wait().unwrap().success());
+
+        drop(holder);
+        let mut second = None;
+        link.start_relay(port, |argv, input| spawn(&mut second, argv, input)).unwrap();
+        until(|| link.relay_ready().then_some(()));
+        assert!(link.take_relay_recovered());
+        assert!(!link.take_relay_recovered());
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pose = until(|| {
+            let _ = sender.send_to(b"-2.0,3.5,0.25", ("127.0.0.1", port));
+            link.pose()
+        });
+        assert_eq!(pose, Angles { yaw: -2.0, pitch: 3.5, roll: 0.25 });
+        drop(link);
+        assert!(until(|| second.as_mut().unwrap().try_wait().unwrap()).success());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn relay_retry_backoff_caps_and_resets() {
+        let t0 = Instant::now();
+        let mut r = RelayRetry::default();
+        assert!(!r.is_due(t0));
+        assert_eq!(r.on_failed(t0), Duration::from_secs(5));
+        assert!(!r.is_due(t0 + Duration::from_secs(4)));
+        assert!(r.is_due(t0 + Duration::from_secs(5)));
+        assert_eq!(r.on_failed(t0 + Duration::from_secs(5)), Duration::from_secs(10));
+        assert_eq!(r.on_failed(t0 + Duration::from_secs(15)), Duration::from_secs(20));
+        assert_eq!(r.on_failed(t0 + Duration::from_secs(35)), Duration::from_secs(30));
+        assert_eq!(r.on_failed(t0 + Duration::from_secs(65)), Duration::from_secs(30));
+        r.on_ready();
+        assert!(!r.is_due(t0 + Duration::from_secs(200)));
+        assert_eq!(r.on_failed(t0 + Duration::from_secs(200)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn xr_driver_state_detects_viture_and_ignores_others_or_stale() {
+        assert!(xr_driver_has_viture("heartbeat=123\nconnected_device_brand=VITURE\nconnected_device_model=Pro XR\n"));
+        assert!(xr_driver_has_viture("connected_device_model=Viture One"));
+        assert!(!xr_driver_has_viture("connected_device_brand=XREAL\nconnected_device_model=Air 2\n"));
+        assert!(!xr_driver_has_viture("connected_device_brand=\nconnected_device_model=\n"));
+
+        let dir = folder("xr-state");
+        let path = dir.join("xr_driver_state");
+        std::fs::write(&path, "connected_device_brand=VITURE\n").unwrap();
+        assert!(xr_driver_viture_active(&path));
+        std::fs::write(&path, "connected_device_brand=XREAL\n").unwrap();
+        assert!(!xr_driver_viture_active(&path));
+        assert!(!xr_driver_viture_active(&dir.join("missing")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn usb_probe_reports_missing_denied_and_accessible() {
+        let dir = folder("usb-probe");
+        let (sys_usb, dev_usb) = (dir.join("sys_usb"), dir.join("dev_usb"));
+        let (sys_hid, dev_dir) = (dir.join("sys_hid"), dir.join("dev"));
+        for p in [&sys_usb, &dev_usb, &sys_hid, &dev_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        assert_eq!(probe_usb_at(&sys_usb, &dev_usb, &sys_hid, &dev_dir), UsbStatus::NotFound);
+
+        let dev = sys_usb.join("1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "35ca\n").unwrap();
+        std::fs::write(dev.join("busnum"), "1\n").unwrap();
+        std::fs::write(dev.join("devnum"), "5\n").unwrap();
+        let node = dev_usb.join("001").join("005");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, b"").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(probe_usb_at(&sys_usb, &dev_usb, &sys_hid, &dev_dir), UsbStatus::Accessible);
+
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores mode 0000; only assert PermissionDenied when running unprivileged.
+        if is_permission_denied(&node) {
+            assert_eq!(probe_usb_at(&sys_usb, &dev_usb, &sys_hid, &dev_dir), UsbStatus::PermissionDenied);
+        }
+
+        let hid = sys_hid.join("hidraw9").join("device");
+        std::fs::create_dir_all(&hid).unwrap();
+        std::fs::write(hid.join("uevent"), "HID_ID=0003:000035CA:00001019\n").unwrap();
+        let hnode = dev_dir.join("hidraw9");
+        std::fs::write(&hnode, b"").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&hnode, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(probe_usb_at(&sys_usb, &dev_usb, &sys_hid, &dev_dir), UsbStatus::Accessible);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn udev_command_quotes_mod_dir_and_triggers_add() {
+        let cmd = udev_install_command("/home/user/my mods/viture-headtrack");
+        assert!(cmd.contains("'/home/user/my mods/viture-headtrack/70-viture.rules'"), "{cmd}");
+        assert!(cmd.contains("--action=add --subsystem-match=usb --subsystem-match=hidraw"), "{cmd}");
+        let quoted = udev_install_command("/home/user/o'reilly/viture-headtrack");
+        assert!(quoted.contains(r"'/home/user/o'\''reilly/viture-headtrack/70-viture.rules'"), "{quoted}");
+        let fallback = udev_install_command("");
+        assert!(fallback.contains("~/.local/share/PengVIn/mods/viture-headtrack/70-viture.rules"), "{fallback}");
+    }
+
+    #[test]
+    fn watchdog_defers_to_active_xr_driver() {
+        let t0 = Instant::now();
+        let snap = |pose, xr| BridgeSnapshot {
+            auto_bridge: true,
+            pose_present: pose,
+            xr_driver_active: xr,
+            bridge_running: false,
+            bridge_alive: false,
+            bridge_fatal: false,
+            bridge_spawned: false,
+            bridge_ended: false,
+        };
+        let mut wd = Watchdog::new(t0);
+        assert_eq!(wd.update(t0 + Duration::from_secs(5), snap(false, true)), WatchdogAction::None);
+        assert_eq!(wd.update(t0 + Duration::from_secs(6), snap(false, false)), WatchdogAction::Start { took_over_external: false });
+
+        let mut wd = Watchdog::new(t0);
+        assert_eq!(wd.update(t0 + Duration::from_millis(100), snap(true, true)), WatchdogAction::None);
+        assert_eq!(wd.update(t0 + Duration::from_secs(10), snap(false, true)), WatchdogAction::None);
+        assert_eq!(wd.update(t0 + Duration::from_secs(11), snap(false, false)), WatchdogAction::Start { took_over_external: true });
     }
 }

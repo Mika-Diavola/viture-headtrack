@@ -1,7 +1,7 @@
 name = "viture-headtrack"
-version = "0.3.3"
+version = "0.3.4"
 author = "mika"
-description = "VITURE Pro XR head tracking: auto-starts bridge, reconnects on cable unplug, turns camera (UDP 127.0.0.1:4242)"
+description = "VITURE XR head tracking: auto-starts bridge, OpenTrack UDP support, reconnects on cable unplug, turns camera (UDP 127.0.0.1:4242)"
 library = "libviture_headtrack.so"
 abi = "1.4"
 # The title has a network of its own. This lets the mod start the relay and bridge supervisor on the machine's.

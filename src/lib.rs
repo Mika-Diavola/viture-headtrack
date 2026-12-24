@@ -12,13 +12,21 @@ use pengvin_mod::{declare_mod, Host, LogLevel, NativeMod};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use link::{BridgeConfig, BridgeEvent, BridgeSnapshot, Link, Watchdog, WatchdogAction, PORT};
+use link::{
+    probe_viture_usb, udev_install_command, xr_driver_viture_active, BridgeConfig, BridgeEvent,
+    BridgeSnapshot, Link, RelayRetry, UsbStatus, Watchdog, WatchdogAction, PORT,
+    XR_DRIVER_STATE_PATH,
+};
 use math::{Angles, Settings, Tracker};
 use view::{keep_final_clean, turn_view, View};
 
 const VK_F9: u8 = 0x78;
+const XR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const USB_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const DIAG_DELAY: Duration = Duration::from_secs(8);
+const NO_POSE_DELAY: Duration = Duration::from_secs(10);
 
 /// The title's build 1.0.2.1, the only one these addresses are known in.
 const TIMESTAMP: u32 = 0x6af7_83d4;
@@ -108,6 +116,14 @@ struct State {
     options: Option<Options>,
     bridge_config: BridgeConfig,
     watchdog: Watchdog,
+    relay_retry: RelayRetry,
+    last_relay_error: Option<String>,
+    xr_active: bool,
+    last_xr_poll: Option<Instant>,
+    xr_notice_shown: bool,
+    last_usb_poll: Option<Instant>,
+    last_usb_status: Option<UsbStatus>,
+    no_pose_since: Instant,
     tracker: Tracker,
     heard: bool,
     connected: bool,
@@ -183,17 +199,30 @@ impl VitureHeadtrack {
                 return None;
             }
         };
-        let relay = link.start_relay(PORT, |argv, input| {
-            self.host.programs().start(argv, Some(input), 0, true).map(|started| started.errors)
-        });
-        match relay {
-            Ok(()) => self.log(LogLevel::Info, &format!("listening on UDP 127.0.0.1:{PORT} and {}", link.path().display())),
-            Err(why) => self.log(
+        if let Err(why) = self.try_start_relay(&mut link, None) {
+            self.log(
                 LogLevel::Warn,
-                &format!("UDP {PORT} is off, python3 could not be started with the network ({why}); poses can still be sent to {}", link.path().display()),
-            ),
+                &format!("UDP {PORT} could not start yet ({why}); will retry in the background (poses can still be sent to {})", link.path().display()),
+            );
+        } else {
+            self.log(LogLevel::Info, &format!("listening on UDP 127.0.0.1:{PORT} and {}", link.path().display()));
         }
         Some(link)
+    }
+
+    fn try_start_relay(&self, link: &mut Link, retry: Option<(&mut RelayRetry, Instant)>) -> Result<(), String> {
+        let res = link.start_relay(PORT, |argv, input| {
+            self.host.programs().start(argv, Some(input), 0, true).map(|started| started.errors)
+        });
+        match res {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                if let Some((retry, now)) = retry {
+                    retry.on_failed(now);
+                }
+                Err(why.to_string())
+            }
+        }
     }
 
     fn start_bridge(&self, link: &mut Link, config: &BridgeConfig, took_over_external: bool) {
@@ -220,11 +249,20 @@ impl VitureHeadtrack {
 impl NativeMod for VitureHeadtrack {
     fn init(host: Host) -> Result<Self, String> {
         let bridge_config = BridgeConfig::resolve(Path::new(host.data_dir()));
+        let now = Instant::now();
         let state = State {
             link: None,
             options: None,
             bridge_config,
-            watchdog: Watchdog::new(Instant::now()),
+            watchdog: Watchdog::new(now),
+            relay_retry: RelayRetry::default(),
+            last_relay_error: None,
+            xr_active: false,
+            last_xr_poll: None,
+            xr_notice_shown: false,
+            last_usb_poll: None,
+            last_usb_status: None,
+            no_pose_since: now,
             tracker: Tracker::default(),
             heard: false,
             connected: false,
@@ -246,21 +284,74 @@ impl NativeMod for VitureHeadtrack {
         }
         let options = Options::register(host);
         let link = self.connect();
+        let now = Instant::now();
         let mut state = self.state();
         state.options = Some(options);
+        if link.as_ref().is_some_and(|l| !l.relay_running()) {
+            state.relay_retry.on_failed(now);
+        }
         state.link = link;
-        state.watchdog = Watchdog::new(Instant::now());
+        state.watchdog = Watchdog::new(now);
+        state.no_pose_since = now;
         Ok(())
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
         let recenter = RECENTER.swap(false, AcqRel);
         let mut state = self.state();
-        let State { link, options, bridge_config, watchdog, tracker, heard, connected } = &mut *state;
+        let now = Instant::now();
+        let State {
+            link,
+            options,
+            bridge_config,
+            watchdog,
+            relay_retry,
+            last_relay_error,
+            xr_active,
+            last_xr_poll,
+            xr_notice_shown,
+            last_usb_poll,
+            last_usb_status,
+            no_pose_since,
+            tracker,
+            heard,
+            connected,
+        } = &mut *state;
         let (Some(link), Some(options)) = (link, options) else { return };
-        if let Some(why) = link.trouble() {
-            self.log(LogLevel::Warn, &format!("the UDP relay ended: {why}; poses can still be sent to {}", link.path().display()));
+
+        if link.poll_relay_ended() {
+            let wait = relay_retry.on_failed(now);
+            let why = link.trouble().unwrap_or_else(|| "exited unexpectedly".into());
+            if last_relay_error.as_deref() != Some(why.as_str()) {
+                self.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "the UDP {PORT} relay ended: {why}; retrying in {}s (direct socket still works at {})",
+                        wait.as_secs(),
+                        link.path().display()
+                    ),
+                );
+                *last_relay_error = Some(why);
+            }
         }
+        if link.take_relay_recovered() {
+            relay_retry.on_ready();
+            *last_relay_error = None;
+            self.log(LogLevel::Info, &format!("listening on UDP 127.0.0.1:{PORT} (relay recovered)"));
+        } else if link.relay_ready() {
+            relay_retry.on_ready();
+        }
+        if !link.relay_running() && relay_retry.is_due(now) {
+            match self.try_start_relay(link, Some((relay_retry, now))) {
+                Ok(()) => {}
+                Err(why) if last_relay_error.as_deref() != Some(why.as_str()) => {
+                    self.log(LogLevel::Warn, &format!("UDP {PORT} retry failed ({why}); will keep retrying"));
+                    *last_relay_error = Some(why);
+                }
+                Err(_) => {}
+            }
+        }
+
         for event in link.drain_bridge_events() {
             match event {
                 BridgeEvent::Info(msg) => self.log(LogLevel::Info, &msg),
@@ -278,16 +369,70 @@ impl NativeMod for VitureHeadtrack {
                 self.log(LogLevel::Info, "headset reconnected; recentered and head poses are arriving");
             }
             *connected = true;
+            *no_pose_since = now;
+            *last_usb_status = None;
+            *xr_notice_shown = false;
         } else {
             *connected = false;
         }
 
+        if last_xr_poll.is_none_or(|at| now.saturating_duration_since(at) >= XR_POLL_INTERVAL) {
+            *last_xr_poll = Some(now);
+            *xr_active = xr_driver_viture_active(std::path::Path::new(XR_DRIVER_STATE_PATH));
+        }
+
+        if pose.is_none() {
+            let silent_for = now.saturating_duration_since(*no_pose_since);
+            if *xr_active && silent_for >= DIAG_DELAY && !*xr_notice_shown {
+                *xr_notice_shown = true;
+                self.log(
+                    LogLevel::Info,
+                    "XRLinuxDriver has a VITURE device connected; waiting for OpenTrack UDP poses (run: xr_driver_cli --opentrack-app)",
+                );
+                self.host.toast("XRLinuxDriver detected; waiting for OpenTrack poses.", 6000);
+            } else if !*xr_active
+                && silent_for >= DIAG_DELAY
+                && last_usb_poll.is_none_or(|at| now.saturating_duration_since(at) >= USB_POLL_INTERVAL)
+            {
+                *last_usb_poll = Some(now);
+                let status = probe_viture_usb();
+                let should_report = match status {
+                    UsbStatus::NotFound | UsbStatus::PermissionDenied => *last_usb_status != Some(status),
+                    UsbStatus::Accessible => silent_for >= NO_POSE_DELAY && *last_usb_status != Some(status),
+                };
+                if should_report {
+                    *last_usb_status = Some(status);
+                    match status {
+                        UsbStatus::NotFound => {
+                            self.log(LogLevel::Info, "no USB vendor 35ca device found in /sys; check the USB-C data cable and port");
+                            self.host.toast("VITURE glasses not detected. Check the cable and port.", 5000);
+                        }
+                        UsbStatus::PermissionDenied => {
+                            let cmd = udev_install_command(self.host.mod_dir());
+                            self.log(
+                                LogLevel::Warn,
+                                &format!(
+                                    "USB access to VITURE glasses is blocked. Run once (on SteamOS, set a password with 'passwd' first if sudo is unset): {cmd} (unplug and replug if still blocked)"
+                                ),
+                            );
+                            self.host.toast("VITURE USB access is blocked. Run the udev command in the mod log.", 8000);
+                        }
+                        UsbStatus::Accessible => {
+                            self.log(LogLevel::Info, "VITURE USB device is accessible, but no tracking poses have arrived yet");
+                            self.host.toast("VITURE glasses connected, but no tracking data yet.", 5000);
+                        }
+                    }
+                }
+            }
+        }
+
         let bridge_ended = link.poll_bridge_ended();
         let action = watchdog.update(
-            Instant::now(),
+            now,
             BridgeSnapshot {
                 auto_bridge: options.auto_bridge(self.host),
                 pose_present: pose.is_some(),
+                xr_driver_active: *xr_active,
                 bridge_running: link.bridge_running(),
                 bridge_alive: link.bridge_alive(),
                 bridge_fatal: link.bridge_fatal(),
