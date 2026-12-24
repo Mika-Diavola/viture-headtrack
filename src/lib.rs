@@ -46,7 +46,9 @@ static VIEW: View = View::new();
 static RECENTER: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn on_recenter(_user: usize, _id: ActionId) {
-    RECENTER.store(true, Release);
+    let _ = std::panic::catch_unwind(|| {
+        RECENTER.store(true, Release);
+    });
 }
 
 struct Options {

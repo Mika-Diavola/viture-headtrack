@@ -342,6 +342,8 @@ try:
                 repeat_exits += 1
                 if repeat_exits % 10 == 0:
                     emit(f'BRIDGE:exited rc={rc} retry_in={backoff:.1f}s (repeated {repeat_exits}x)')
+                else:
+                    emit(f'BRIDGE:exited_quiet rc={rc} retry_in={backoff:.1f}s')
 
         if not stopping and proc is None and next_spawn is not None and time.monotonic() >= next_spawn:
             proc, err_fd, started_at, sdk_lines, err_buf = launch(False)
@@ -500,6 +502,8 @@ fn handle_bridge_line(shared: &Shared, line: &str) {
     if line == "BRIDGE:started" || line == "BRIDGE:restarted" {
         shared.bridge_alive.store(true, Release);
         shared.bridge_spawned.store(true, Release);
+    } else if line.starts_with("BRIDGE:exited_quiet") {
+        shared.bridge_alive.store(false, Release);
     } else if let Some(rest) = line.strip_prefix("BRIDGE:exited") {
         shared.bridge_alive.store(false, Release);
         shared.push_event(BridgeEvent::Info(format!("viture_udp_bridge exited ({})", rest.trim())));
@@ -1066,5 +1070,14 @@ mod tests {
         assert_eq!(wd.update(t0 + Duration::from_secs(35), snap(true, false, false, false, true, false, false)), WatchdogAction::None);
         assert_eq!(wd.update(t0 + Duration::from_secs(36), snap(false, false, false, false, true, false, false)), WatchdogAction::Stop);
         assert_eq!(wd.update(t0 + Duration::from_secs(37), snap(false, false, false, false, true, false, false)), WatchdogAction::None);
+    }
+
+    #[test]
+    fn quiet_exit_clears_bridge_alive() {
+        let shared = Shared::default();
+        handle_bridge_line(&shared, "BRIDGE:started");
+        assert!(shared.bridge_alive.load(Acquire));
+        handle_bridge_line(&shared, "BRIDGE:exited_quiet rc=1 retry_in=2.0s");
+        assert!(!shared.bridge_alive.load(Acquire));
     }
 }

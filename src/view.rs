@@ -130,14 +130,16 @@ unsafe fn write(frame: *mut u32, bits: Bits) {
 /// # Safety
 /// `user` is the address of a `'static` [`View`]; `regs` as for [`frame`].
 pub unsafe extern "C" fn turn_view(user: usize, regs: *mut Regs) {
-    let (Some(view), Some(frame)) = (unsafe { (user as *const View).as_ref() }, unsafe { frame(regs) }) else {
-        return;
-    };
-    view.with_stash(|| {
-        if let Some(turned) = view.turn(unsafe { read(frame) }) {
-            unsafe { write(frame, turned) };
-        }
-    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(view), Some(frame)) = (unsafe { (user as *const View).as_ref() }, unsafe { frame(regs) }) else {
+            return;
+        };
+        view.with_stash(|| {
+            if let Some(turned) = view.turn(unsafe { read(frame) }) {
+                unsafe { write(frame, turned) };
+            }
+        });
+    }));
 }
 
 /// Before the title copies the frame in `rcx` into its final camera block: puts back the basis the
@@ -146,14 +148,16 @@ pub unsafe extern "C" fn turn_view(user: usize, regs: *mut Regs) {
 /// # Safety
 /// As for [`turn_view`].
 pub unsafe extern "C" fn keep_final_clean(user: usize, regs: *mut Regs) {
-    let (Some(view), Some(frame)) = (unsafe { (user as *const View).as_ref() }, unsafe { frame(regs) }) else {
-        return;
-    };
-    view.with_stash(|| {
-        if unsafe { read(frame) } == load(&view.turned) {
-            unsafe { write(frame, load(&view.own)) };
-        }
-    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(view), Some(frame)) = (unsafe { (user as *const View).as_ref() }, unsafe { frame(regs) }) else {
+            return;
+        };
+        view.with_stash(|| {
+            if unsafe { read(frame) } == load(&view.turned) {
+                unsafe { write(frame, load(&view.own)) };
+            }
+        });
+    }));
 }
 
 #[cfg(test)]

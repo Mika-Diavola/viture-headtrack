@@ -1,5 +1,5 @@
 name = "viture-headtrack"
-version = "0.3.2"
+version = "0.3.3"
 author = "mika"
 description = "VITURE Pro XR head tracking: auto-starts bridge, reconnects on cable unplug, turns camera (UDP 127.0.0.1:4242)"
 library = "libviture_headtrack.so"

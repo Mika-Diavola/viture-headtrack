@@ -2,7 +2,7 @@
   <img src="image.png" alt="viture-headtrack" width="240" />
 </p>
 
-# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.2)
+# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.3.3)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
@@ -14,13 +14,13 @@ Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, a
 
 ## Release Artifact
 
-Download `viture-headtrack-v0.3.2.tar.gz` from this repository's **Releases** page.
+Download `viture-headtrack-v0.3.3.tar.gz` from this repository's **Releases** page.
 
 | Field | Value |
 |---|---|
-| **Archive** | `viture-headtrack-v0.3.2.tar.gz` |
+| **Archive** | `viture-headtrack-v0.3.3.tar.gz` |
 | **SHA-256** | Listed in the GitHub Release notes (alongside archive size) |
-| **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux, built from tag `v0.3.2`) |
+| **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux, built from tag `v0.3.3`) |
 
 ### Archive Contents
 
@@ -28,6 +28,8 @@ Download `viture-headtrack-v0.3.2.tar.gz` from this repository's **Releases** pa
 viture-headtrack/
 ├── LICENSE
 ├── README.md
+├── icon.png
+├── image.png
 ├── libviture_headtrack.so
 ├── mod.toml
 └── viture_udp_bridge.c
@@ -102,17 +104,17 @@ If any command says `command not found`, run the line for your Linux distro and 
 
 ### Step 3: Install the Mod into PengVIn
 
-Assuming you downloaded `viture-headtrack-v0.3.2.tar.gz` into `~/Downloads`:
+Assuming you downloaded `viture-headtrack-v0.3.3.tar.gz` into `~/Downloads`:
 
-1. Verify the download checksum against the SHA-256 published in the **v0.3.2** GitHub Release notes:
+1. Verify the download checksum against the SHA-256 published in the **v0.3.3** GitHub Release notes:
    ```bash
    cd ~/Downloads
-   sha256sum viture-headtrack-v0.3.2.tar.gz
+   sha256sum viture-headtrack-v0.3.3.tar.gz
    ```
 2. Extract it into PengVIn's mods folder *(skip if PengVIn's mod loader/discovery already installed it)*:
    ```bash
    mkdir -p ~/.local/share/PengVIn/mods
-   tar -xzf ~/Downloads/viture-headtrack-v0.3.2.tar.gz -C ~/.local/share/PengVIn/mods/
+   tar -xzf ~/Downloads/viture-headtrack-v0.3.3.tar.gz -C ~/.local/share/PengVIn/mods/
    ```
    *(In a graphical file manager, press `Ctrl+H` to view hidden folders like `.local`.)*
 3. Check that there are **no older duplicate** `Viture-Headtracking` or `Viture-Headtracking-Test` folders sitting next to it:
@@ -121,7 +123,7 @@ Assuming you downloaded `viture-headtrack-v0.3.2.tar.gz` into `~/Downloads`:
    ls -la ~/.local/share/PengVIn/mods/viture-headtrack/
    ```
 
-- **Verify:** The SHA-256 matches the Release notes, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `viture_udp_bridge.c`, `README.md`, and `LICENSE`.
+- **Verify:** The SHA-256 matches the Release notes, and `viture-headtrack/` contains `libviture_headtrack.so`, `mod.toml`, `viture_udp_bridge.c`, `README.md`, `LICENSE`, `icon.png`, and `image.png`.
 
 ---
 
@@ -196,7 +198,7 @@ lsusb | grep -i 35ca
 
 - **Verify:** The PengVIn mod log shows:
   - `listening on UDP 127.0.0.1:4242`
-  - `BRIDGE:started`
+  - `auto-starting …`
   - `head poses are arriving`
 
 ---
@@ -227,7 +229,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
    export VITURE_BRIDGE_BIN="/path/to/viture_udp_bridge"
    export VITURE_SDK_LIBS="/path/to/viture_one_linux_sdk_1.0.7/libs"
    ```
-2. **Config file** named `bridge.conf` inside the mod's PengVIn data directory (`#` comment lines are ignored):
+2. **Config file** named `bridge.conf` inside the mod's PengVIn data directory (default: `~/.local/share/PengVIn/mods/.pengvin/data/viture-headtrack/bridge.conf`; `#` comment lines are ignored):
    ```ini
    bridge = /path/to/viture_udp_bridge
    libs = /path/to/viture_one_linux_sdk_1.0.7/libs
@@ -261,7 +263,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 If your distro fails to load the prebuilt `libviture_headtrack.so` (for example due to a `glibc` version mismatch), or if you edit `src/`:
 
 ```bash
-git clone --branch v0.3.2 https://github.com/Mika-Diavola/viture-headtrack.git
+git clone --branch v0.3.3 https://github.com/Mika-Diavola/viture-headtrack.git
 cd viture-headtrack
 cargo build --release --locked
 cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-headtrack/libviture_headtrack.so
@@ -280,10 +282,10 @@ cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-head
 | `viture.h: No such file or directory` (Step 4) | Check Step 2: `~/viture-sdk/viture_one_linux_sdk_1.0.7/include/viture.h` must exist. |
 | `libviture_one_sdk.so` or `libz.so.1` missing | Check Step 2 (`libs/` folder) and ensure `zlib` is installed (Step 1). |
 | `init() -> 0` or bridge keeps exiting (Step 6) | Re-apply the `udev` rule (Step 5), reload, physically unplug/replug the glasses, and verify you are using a USB-C data port (not charge-only). |
-| `FATAL:bridge binary not found or not executable` | Re-run Step 4 or verify `chmod +x ~/viture-sdk/viture_udp_bridge` (or your `VITURE_BRIDGE_BIN` / `bridge.conf` path). |
+| `auto-bridge stopped: bridge binary not found or not executable` | Re-run Step 4 or verify `chmod +x ~/viture-sdk/viture_udp_bridge` (or your `VITURE_BRIDGE_BIN` / `bridge.conf` path). |
 | `SDK libs folder not found near ...` | Check Step 2 or set `VITURE_SDK_LIBS` / `bridge.conf` `libs = ...`. |
 | `cannot listen on UDP 127.0.0.1:4242` | Close OpenTrack or any leftover process holding UDP port `4242`. |
 | `UDP 4242 is off, python3 could not be started` | Install `python3` (Step 1) and keep `network = true` in `mod.toml`. |
-| `BRIDGE:exited rc=<n> retry_in=<t>s` | Read the `SDK:` lines directly above it in the log (usually missing `.so` libs or USB permissions). |
+| `viture_udp_bridge exited (rc=<n> retry_in=<t>s)` | Read the `viture_udp_bridge:` warning lines directly above it in the log (usually missing `.so` libs or USB permissions). |
 | `libviture_headtrack.so` fails to load (`GLIBC` / symbol error) | Rebuild locally using the section above. |
 | Mod works at first then behaves weirdly after an update | Confirm no duplicate `Viture-Headtracking*` folder exists in `~/.local/share/PengVIn/mods/`. |
