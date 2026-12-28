@@ -115,7 +115,19 @@ impl Tracker {
 
     /// One frame. Without a `pose` the view eases back to the title's.
     pub fn step(&mut self, pose: Option<Angles>, dt: f64, s: &Settings) -> Angles {
-        let target = pose.filter(|p| p.is_finite()).map_or(Angles::ZERO, |pose| {
+        self.step_inner(pose, dt, s, false)
+    }
+
+    /// In floating aim mode, restore the original view as soon as the player returns
+    /// to the yaw/pitch deadzone, so the stock reticle is aligned as the ring disappears.
+    pub fn step_aim(&mut self, pose: Option<Angles>, dt: f64, s: &Settings) -> Angles {
+        let s = Settings { use_roll: false, ..*s };
+        self.step_inner(pose, dt, &s, true)
+    }
+
+    fn step_inner(&mut self, pose: Option<Angles>, dt: f64, s: &Settings, snap_to_center: bool) -> Angles {
+        let pose = pose.filter(|p| p.is_finite());
+        let target = pose.map_or(Angles::ZERO, |pose| {
             let centre = *self.centre.get_or_insert(pose);
             let axis = |delta: f32, invert: bool, most: f32| {
                 // Growing from 0 at the edge, so leaving the deadzone does not jump.
@@ -129,6 +141,10 @@ impl Tracker {
                 roll: if s.use_roll { axis(head.roll, s.invert_roll, MAX_ROLL) } else { 0.0 },
             }
         });
+        if snap_to_center && pose.is_some() && target == Angles::ZERO {
+            self.rest();
+            return self.offset;
+        }
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) as f32 } else { 0.0 };
         let share = 1.0 - (-FOLLOW * dt).exp();
         self.offset = self.offset.zip(target, |from, to| from + (to - from) * share);
@@ -141,6 +157,15 @@ impl Tracker {
 
 fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Projects the original camera's centre ray into the turned view, in half-screen-height units.
+pub fn project_aim(forward: Vec3, [right, turned_forward, up]: Basis, scale: f32) -> Option<[f32; 2]> {
+    let depth = dot(forward, turned_forward);
+    (depth > 0.0).then(|| {
+        let factor = scale / depth;
+        [dot(forward, right) * factor, dot(forward, up) * factor]
+    })
 }
 
 fn cross(a: Vec3, b: Vec3) -> Vec3 {
@@ -356,6 +381,20 @@ mod tests {
             let got = settled(centre, pose, &settings);
             assert!(near(got, want), "{name}: {got:?}");
         }
+    }
+
+    #[test]
+    fn floating_aim_returns_to_center_inside_the_deadzone() {
+        let settings = Settings { deadzone: 1.5, use_roll: true, ..PLAIN };
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.step_aim(Some(Angles::ZERO), 0.1, &settings), Angles::ZERO);
+        let turned = tracker.step_aim(Some(angles(12.0, 0.0, 15.0)), 0.1, &settings);
+        assert!(turned.yaw > 0.0);
+        assert_eq!(turned.roll, 0.0);
+        // Missing data still eases back; a fresh pose inside the deadzone snaps to centre.
+        let stale = tracker.step_aim(None, 0.01, &settings);
+        assert!(stale.yaw > 0.0 && stale.yaw < turned.yaw);
+        assert_eq!(tracker.step_aim(Some(angles(1.0, -1.5, 15.0)), 0.01, &settings), Angles::ZERO);
     }
 
     #[test]

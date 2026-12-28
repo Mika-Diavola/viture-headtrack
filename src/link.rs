@@ -766,6 +766,7 @@ pub enum WatchdogAction {
     Start { took_over_external: bool },
     Restart { first_in_outage: bool },
     Stop,
+    YieldToXrDriver,
 }
 
 /// Exponential backoff schedule for retrying the UDP 4242 relay after failure.
@@ -986,6 +987,11 @@ impl Watchdog {
         if self.mode == WatchdogMode::Fatal {
             return WatchdogAction::None;
         }
+        // Yield even if poses are still arriving or the supervisor is waiting to respawn.
+        if self.mode == WatchdogMode::Managed && s.xr_driver_active {
+            *self = Self::new(now);
+            return if s.bridge_running { WatchdogAction::YieldToXrDriver } else { WatchdogAction::None };
+        }
         if s.pose_present {
             self.last_pose_at = Some(now);
             self.silent_attempts = 0;
@@ -1163,6 +1169,14 @@ mod tests {
             link.pose()
         });
         assert_eq!(pose, Angles { yaw: -4.5, pitch: 6.0, roll: 0.0 });
+
+        // OpenTrack uses the same live relay when XRLinuxDriver takes over.
+        let packet = [0.0_f64, 0.0, 0.0, 12.0, -5.0, 1.5].map(f64::to_le_bytes).concat();
+        let expected = Angles { yaw: 12.0, pitch: -5.0, roll: 1.5 };
+        until(|| {
+            bridge.send_to(&packet, ("127.0.0.1", port)).unwrap();
+            (link.pose() == Some(expected)).then_some(())
+        });
         assert_eq!(link.trouble(), None);
         drop(link);
         let mut child = child.unwrap();
@@ -1460,5 +1474,46 @@ mod tests {
         assert_eq!(wd.update(t0 + Duration::from_millis(100), snap(true, true)), WatchdogAction::None);
         assert_eq!(wd.update(t0 + Duration::from_secs(10), snap(false, true)), WatchdogAction::None);
         assert_eq!(wd.update(t0 + Duration::from_secs(11), snap(false, false)), WatchdogAction::Start { took_over_external: true });
+    }
+
+    #[test]
+    fn watchdog_yields_a_managed_bridge_when_xr_driver_appears() {
+        let t0 = Instant::now();
+        let idle = BridgeSnapshot {
+            auto_bridge: true,
+            pose_present: false,
+            xr_driver_active: false,
+            bridge_running: false,
+            bridge_alive: false,
+            bridge_fatal: false,
+            bridge_spawned: false,
+            bridge_ended: false,
+        };
+
+        // Yield both during streaming and while the supervisor waits to respawn.
+        for streaming in [true, false] {
+            let mut wd = Watchdog::new(t0);
+            assert_eq!(wd.update(t0 + PROBE_WAIT, idle), WatchdogAction::Start { took_over_external: false });
+            let handoff = BridgeSnapshot {
+                pose_present: streaming,
+                xr_driver_active: true,
+                bridge_running: true,
+                bridge_alive: streaming,
+                ..idle
+            };
+            assert_eq!(wd.update(t0 + Duration::from_secs(2), handoff), WatchdogAction::YieldToXrDriver);
+            let waiting = BridgeSnapshot { xr_driver_active: true, ..idle };
+            assert_eq!(wd.update(t0 + Duration::from_secs(20), waiting), WatchdogAction::None);
+
+            // External poses still work and prevent takeover after XRLinuxDriver goes away.
+            let external = BridgeSnapshot { pose_present: true, ..waiting };
+            let last_pose = t0 + Duration::from_secs(21);
+            assert_eq!(wd.update(last_pose, external), WatchdogAction::None);
+            assert_eq!(wd.update(last_pose + Duration::from_secs(1), idle), WatchdogAction::None);
+            assert_eq!(
+                wd.update(last_pose + EXTERNAL_TAKEOVER_WAIT, idle),
+                WatchdogAction::Start { took_over_external: true }
+            );
+        }
     }
 }

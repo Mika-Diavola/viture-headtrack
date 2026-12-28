@@ -19,12 +19,13 @@
 use pengvin_mod::hooks::Regs;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
-use crate::math::{look, Angles, Basis};
+use crate::math::{look, project_aim, Angles, Basis};
 
 /// Where the nine basis floats are in a camera frame. The fourth of each row belongs to the title.
 const CELLS: [usize; 9] = [0, 1, 2, 4, 5, 6, 8, 9, 10];
 
 type Bits = [u32; 9];
+const NO_AIM_MARKER: u64 = u64::MAX;
 
 pub struct View {
     /// 0 while the head turns nothing: PengVIn then skips `turn_view` without calling it.
@@ -32,6 +33,10 @@ pub struct View {
     /// Yaw and pitch in one word, so they are always of one pose.
     yaw_pitch: AtomicU64,
     roll: AtomicU32,
+    /// Positive projection scale while testing a floating aim marker, zero otherwise.
+    aim_scale: AtomicU32,
+    /// Two packed screen coordinates from the same camera frame.
+    aim_marker: AtomicU64,
     /// Held for the stash below; a thread that finds it held leaves the frame alone.
     busy: AtomicBool,
     /// The last basis turned: as the title had it, and as it was left.
@@ -45,6 +50,8 @@ impl View {
             gate: AtomicU64::new(0),
             yaw_pitch: AtomicU64::new(0),
             roll: AtomicU32::new(0),
+            aim_scale: AtomicU32::new(0),
+            aim_marker: AtomicU64::new(NO_AIM_MARKER),
             busy: AtomicBool::new(false),
             own: [const { AtomicU32::new(0) }; 9],
             turned: [const { AtomicU32::new(0) }; 9],
@@ -56,6 +63,24 @@ impl View {
         self.roll.store(head.roll.to_bits(), Relaxed);
         self.yaw_pitch.store(u64::from(head.yaw.to_bits()) << 32 | u64::from(head.pitch.to_bits()), Relaxed);
         self.gate.store(u64::from(head != Angles::ZERO), Release);
+        if head == Angles::ZERO {
+            self.aim_marker.store(NO_AIM_MARKER, Release);
+        }
+    }
+
+    pub fn set_aim_projection(&self, scale: Option<f32>) {
+        self.aim_scale.store(scale.unwrap_or(0.0).to_bits(), Release);
+        if scale.is_none() {
+            self.aim_marker.store(NO_AIM_MARKER, Release);
+        }
+    }
+
+    pub fn aim_marker(&self) -> Option<[f32; 2]> {
+        let packed = self.aim_marker.load(Acquire);
+        if packed == NO_AIM_MARKER || self.aim_scale.load(Acquire) == 0 || self.gate.load(Acquire) == 0 {
+            return None;
+        }
+        Some([f32::from_bits((packed >> 32) as u32), f32::from_bits(packed as u32)])
     }
 
     fn head(&self) -> Angles {
@@ -78,7 +103,17 @@ impl View {
     fn turn(&self, found: Bits) -> Option<Bits> {
         // Our own work back again: start from what the title had, not from that.
         let own = if found == load(&self.turned) { load(&self.own) } else { found };
-        let turned = to_bits(look(to_basis(own), self.head())?);
+        let basis = to_basis(own);
+        let turned = look(basis, self.head());
+        let scale = f32::from_bits(self.aim_scale.load(Acquire));
+        if scale > 0.0 {
+            let mark = turned.and_then(|view| project_aim(basis[1], view, scale));
+            let packed = mark.map_or(NO_AIM_MARKER, |[x, y]| {
+                u64::from(x.to_bits()) << 32 | u64::from(y.to_bits())
+            });
+            self.aim_marker.store(packed, Release);
+        }
+        let turned = to_bits(turned?);
         store(&self.own, own);
         store(&self.turned, turned);
         Some(turned)
@@ -208,6 +243,23 @@ mod tests {
             assert!(CELLS.contains(&i) || frame.0[i] == title.0[i], "cell {i}");
         }
         assert!((frame.yaw() - 20.0).abs() < 0.01, "{}", frame.yaw());
+    }
+
+    #[test]
+    fn marker_follows_original_aim_in_the_turned_view() {
+        let view = View::new();
+        view.set_aim_projection(Some(2.0));
+        view.set(head(10.0));
+        let mut frame = Frame::level();
+        call(turn_view, &view, &mut frame);
+        let [x, y] = view.aim_marker().unwrap();
+        // A leftward turn puts the original aim to the right of screen centre.
+        assert!((x - 2.0 * 10.0_f32.to_radians().tan()).abs() < 0.001);
+        assert!(y.abs() < 0.001);
+        call(keep_final_clean, &view, &mut frame);
+        assert_eq!(frame, Frame::level());
+        view.set_aim_projection(None);
+        assert_eq!(view.aim_marker(), None);
     }
 
     #[test]

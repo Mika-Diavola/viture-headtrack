@@ -1,6 +1,6 @@
 [package]
 name = "viture-headtrack"
-version = "0.3.4"
+version = "0.5.0"
 license = "GPL-3.0-or-later"
 edition = "2021"
 

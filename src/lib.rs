@@ -8,6 +8,7 @@ mod view;
 use pengvin_mod::actions::{ActionId, KeyChord};
 use pengvin_mod::input::MOD_CTRL;
 use pengvin_mod::config::ConfigId;
+use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{declare_mod, Host, LogLevel, NativeMod};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -27,6 +28,11 @@ const XR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const USB_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const DIAG_DELAY: Duration = Duration::from_secs(8);
 const NO_POSE_DELAY: Duration = Duration::from_secs(10);
+
+// Camera queries in PengVIn's native catalog for build 1.0.2.1.
+const IS_AIM_CAM_ACTIVE: u64 = 0x46F6_1F88_9670_BA90;
+const IS_FIRST_PERSON_AIM_CAM_ACTIVE: u64 = 0xB491_3DED_09CE_CB3A;
+const GET_FINAL_RENDERED_CAM_FOV: u64 = 0xE1AF_7095_FB50_8868;
 
 /// The title's build 1.0.2.1, the only one these addresses are known in.
 const TIMESTAMP: u32 = 0x6af7_83d4;
@@ -67,6 +73,7 @@ struct Options {
     use_roll: Option<ConfigId>,
     invert_roll: Option<ConfigId>,
     auto_bridge: Option<ConfigId>,
+    floating_aim_marker: Option<ConfigId>,
 }
 
 impl Options {
@@ -85,6 +92,12 @@ impl Options {
                 "Auto-start bridge",
                 "Launch and automatically reconnect viture_udp_bridge when the glasses are unplugged",
                 true,
+            ),
+            floating_aim_marker: flag(
+                "floating_aim_marker",
+                "Experimental floating aim marker",
+                "Keep limited head tracking during third-person aim and draw a white marker outside the deadzone",
+                false,
             ),
         }
     }
@@ -143,6 +156,21 @@ impl VitureHeadtrack {
         self.host.log(level, message);
     }
 
+    /// Called from `tick` on the script thread, on the supported title build.
+    fn camera_flag(&self, hash: u64) -> bool {
+        // SAFETY: callers use one of the two aim-camera queries, which take no arguments
+        // and return a 32-bit BOOL.
+        unsafe { self.host.natives().call::<1>(hash, &[]) }.is_some_and(|[result]| result as u32 != 0)
+    }
+
+    /// Normal third-person aim only. Keep narrow zooms and unknown FOVs on the normal aim path.
+    fn aim_projection_scale(&self) -> Option<f32> {
+        // SAFETY: the script-thread native takes no arguments and returns a float in degrees.
+        let [bits] = unsafe { self.host.natives().call::<1>(GET_FINAL_RENDERED_CAM_FOV, &[]) }?;
+        let fov = f32::from_bits(bits as u32);
+        (30.0..=120.0).contains(&fov).then(|| (0.5 * fov.to_radians()).tan().recip())
+    }
+
     /// Stages both hooks, or says why the mod cannot run. Nothing stays staged after an error.
     fn hook(host: Host) -> Result<(), String> {
         let base = host.title_base();
@@ -162,7 +190,7 @@ impl VitureHeadtrack {
         }
         let user = std::ptr::from_ref(&VIEW) as usize;
         let hooks = host.hooks();
-        // SAFETY: a direct call and a routine's entry, both just checked; the callbacks, `VIEW` and
+        // SAFETY: two direct call sites, both just checked; the callbacks, `VIEW` and
         // its gate last as long as the process, since PengVIn never unloads a mod's library.
         // Hook the call site FINAL_CALL (0x00A8_1BEE) rather than FINAL_SET's entry (0x05DB_2BD0)
         // so FINAL_SET's bytes stay untouched (avoiding Villain Wear's check), and leave it
@@ -247,6 +275,8 @@ impl VitureHeadtrack {
 }
 
 impl NativeMod for VitureHeadtrack {
+    const HAS_OVERLAY: bool = true;
+
     fn init(host: Host) -> Result<Self, String> {
         let bridge_config = BridgeConfig::resolve(Path::new(host.data_dir()));
         let now = Instant::now();
@@ -334,12 +364,14 @@ impl NativeMod for VitureHeadtrack {
                 *last_relay_error = Some(why);
             }
         }
-        if link.take_relay_recovered() {
+        // The relay can report ready and then exit between ticks; an exit must keep its retry.
+        let recovered = link.take_relay_recovered();
+        if link.relay_ready() {
             relay_retry.on_ready();
-            *last_relay_error = None;
-            self.log(LogLevel::Info, &format!("listening on UDP 127.0.0.1:{PORT} (relay recovered)"));
-        } else if link.relay_ready() {
-            relay_retry.on_ready();
+            if recovered {
+                *last_relay_error = None;
+                self.log(LogLevel::Info, &format!("listening on UDP 127.0.0.1:{PORT} (relay recovered)"));
+            }
         }
         if !link.relay_running() && relay_retry.is_due(now) {
             match self.try_start_relay(link, Some((relay_retry, now))) {
@@ -361,6 +393,10 @@ impl NativeMod for VitureHeadtrack {
         }
         let pose = link.pose();
         if pose.is_some() {
+            // Confirm the first pose, and clear up any warning shown during a longer outage.
+            if !*heard || (!*connected && (last_usb_status.is_some() || *xr_notice_shown)) {
+                self.host.toast("VITURE tracking data received.", 4000);
+            }
             if !*heard {
                 *heard = true;
                 self.log(LogLevel::Info, "head poses are arriving");
@@ -463,20 +499,52 @@ impl NativeMod for VitureHeadtrack {
                     self.log(LogLevel::Info, "auto-start bridge disabled; cleared bridge error state");
                 }
             }
+            WatchdogAction::YieldToXrDriver => {
+                link.stop_bridge();
+                self.log(LogLevel::Info, "XRLinuxDriver detected; stopping the managed VITURE bridge and leaving OpenTrack active");
+            }
         }
 
         if recenter {
             tracker.recenter();
         }
-        if player_ready {
-            VIEW.set(tracker.step(pose, dt, &options.read(self.host)));
-        } else {
+        let first_person_aim = player_ready && self.camera_flag(IS_FIRST_PERSON_AIM_CAM_ACTIVE);
+        let aiming = player_ready && (first_person_aim || self.camera_flag(IS_AIM_CAM_ACTIVE));
+        let floating_aim = aiming && !first_person_aim
+            && options.floating_aim_marker.is_some_and(|id| self.host.config().get_bool(id));
+        let aim_scale = floating_aim.then(|| self.aim_projection_scale()).flatten();
+        VIEW.set_aim_projection(aim_scale);
+        if !player_ready || (aiming && aim_scale.is_none()) {
             tracker.rest();
             VIEW.set(Angles::ZERO);
+        } else {
+            let settings = options.read(self.host);
+            // Keep the original aim direction comfortably on screen during the experiment.
+            let head = if aim_scale.is_some() {
+                let mut head = tracker.step_aim(pose, dt, &settings);
+                head.yaw = head.yaw.clamp(-12.0, 12.0);
+                head.pitch = head.pitch.clamp(-8.0, 8.0);
+                head
+            } else {
+                tracker.step(pose, dt, &settings)
+            };
+            VIEW.set(head);
+        }
+    }
+
+    fn overlay(&self, surface: &Overlay) {
+        let Some([x, y]) = VIEW.aim_marker() else { return };
+        let half_height = surface.height * 0.5;
+        let x = surface.width * 0.5 + x * half_height;
+        let y = half_height - y * half_height;
+        if (6.0..=surface.width - 6.0).contains(&x) && (6.0..=surface.height - 6.0).contains(&y) {
+            surface.circle(x, y, 5.0, [0.0, 0.0, 0.0, 0.9], 2.5);
+            surface.circle(x, y, 5.0, [1.0, 1.0, 1.0, 1.0], 1.2);
         }
     }
 
     fn shutdown(&self) {
+        VIEW.set_aim_projection(None);
         VIEW.set(Angles::ZERO);
         let link = self.state().link.take();
         drop(link);
