@@ -2,7 +2,7 @@
   <img src="icon.png" alt="viture-headtrack" width="240" />
 </p>
 
-# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.5.0)
+# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.5.1)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
@@ -20,15 +20,17 @@ Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, a
 
 ## Release Artifact
 
-Install directly from **PengVIn's Mod Browser** (recommended), or download `viture-headtrack-v0.5.0.tar.gz` from this repository's **Releases** page.
+Install directly from **PengVIn's Mod Browser** (recommended), or download `viture-headtrack-v0.5.1.tar.gz` from this repository's **Releases** page.
 
 | Field | Value |
 |---|---|
-| **Archive** | `viture-headtrack-v0.5.0.tar.gz` |
+| **Archive** | `viture-headtrack-v0.5.1.tar.gz` |
 | **SHA-256** | Listed in the GitHub Release notes (alongside archive size) |
 | **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux) |
 
 **Upgrading from 0.3.x:** Your existing SDK bridge and `bridge.conf` can be reused. v0.5.0 stops the managed bridge when it detects XRLinuxDriver taking over a VITURE device, even if tracking was already running. It also keeps the UDP relay retry scheduled if the relay reports ready and then immediately exits.
+
+**v0.5.1:** Source builds use Rust `1.100.1`, matching PengVIn so the Mod Browser can reuse its installed toolchain. Tracking behavior is unchanged from v0.5.0.
 
 ### Archive Contents
 
@@ -114,17 +116,17 @@ If any command says `command not found`, run the line for your Linux distro and 
 
 > **Recommended:** Install **VITURE Headtrack** directly from **PengVIn's Mod Browser** and enable it—then skip to **Step 4**. The commands below are only for manual/offline installs.
 
-Assuming you downloaded `viture-headtrack-v0.5.0.tar.gz` into `~/Downloads`:
+Assuming you downloaded `viture-headtrack-v0.5.1.tar.gz` into `~/Downloads`:
 
-1. Verify the download checksum against the SHA-256 published in the **v0.5.0** GitHub Release notes:
+1. Verify the download checksum against the SHA-256 published in the **v0.5.1** GitHub Release notes:
    ```bash
    cd ~/Downloads
-   sha256sum viture-headtrack-v0.5.0.tar.gz
+   sha256sum viture-headtrack-v0.5.1.tar.gz
    ```
 2. Extract it into PengVIn's mods folder *(manual/offline fallback only)*:
    ```bash
    mkdir -p ~/.local/share/PengVIn/mods
-   tar -xzf ~/Downloads/viture-headtrack-v0.5.0.tar.gz -C ~/.local/share/PengVIn/mods/
+   tar -xzf ~/Downloads/viture-headtrack-v0.5.1.tar.gz -C ~/.local/share/PengVIn/mods/
    ```
    *(In a graphical file manager, press `Ctrl+H` to view hidden folders like `.local`.)*
 3. Check that there are **no older duplicate** `Viture-Headtracking` or `Viture-Headtracking-Test` folders sitting next to it:
@@ -286,7 +288,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 If your distro fails to load the prebuilt `libviture_headtrack.so` (for example due to a `glibc` version mismatch), or if you edit `src/`:
 
 ```bash
-git clone --branch v0.5.0 https://github.com/Mika-Diavola/viture-headtrack.git
+git clone --branch v0.5.1 https://github.com/Mika-Diavola/viture-headtrack.git
 cd viture-headtrack
 cargo build --release --locked
 cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-headtrack/libviture_headtrack.so
