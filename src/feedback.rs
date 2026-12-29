@@ -1,259 +1,178 @@
-use pengvin_mod::hooks::Natives;
-use std::time::{Duration, Instant};
+use pengvin_mod::detours::{DetourDesc, HOOK_OK};
+use pengvin_mod::Host;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::OnceLock;
+use std::time::Instant;
 
-// Build 1.0.2.1. Entity references occupy two VM cells, including native results.
-type Entity = [u64; 2];
-fn health_hit(previous: &mut i32, current: i32, player_last_damage: bool) -> bool {
-    let hit = current < *previous && player_last_damage;
-    *previous = current;
-    hit
-}
-const PLAYER_PED: u64 = 0x6471F11FF69D8A77;
-const PLAYER_INDEX: u64 = 0x26A8372BB81C7A4F;
-const AIM_TARGET: u64 = 0xF47CF152597E83EE;
-const SHOOTING: u64 = 0x32F80E5ECB9E97D7;
-const EXISTS: u64 = 0xD1F0E9882BD42914;
-const IS_PED: u64 = 0xD225B15A307E896E;
-const IS_PLAYER: u64 = 0x73934974EDACB3CB;
-const HEALTH: u64 = 0x158C3F087DC97878;
-const DEAD: u64 = 0x18AFB44582A4E077;
-const LAST_DAMAGED_BY: u64 = 0x00536222C13D725E;
-const SOURCE_OF_DEATH: u64 = 0x147B8D736C3749B2;
+const RESOLVER: usize = 0x027F3800;
+const SYNC: usize = 0x01F69F10;
+// Whole push/sub instructions, covering the host's five-byte jump. The
+// guide's longer identification signatures both end inside the next mov.
+const RESOLVER_BYTES: [u8; 8] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28];
+const SYNC_BYTES: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+static UI_FALLBACK: AtomicBool = AtomicBool::new(false);
+static RESOLVER_NEXT: AtomicUsize = AtomicUsize::new(0);
+static SYNC_NEXT: AtomicUsize = AtomicUsize::new(0);
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+const INACTIVE: u64 = u64::MAX;
+static PULSE: AtomicU64 = AtomicU64::new(INACTIVE);
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Flash {
-    #[default]
-    Idle,
-    Shot,
-    Hit,
-    Kill,
+fn millis() -> u64 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-#[derive(Default)]
-pub struct Feedback {
-    player: Entity,
-    target: Option<(Entity, i32, bool)>,
-    pending: Vec<(Entity, Instant, i32)>,
-    last_shot: Option<Instant>,
-    confirmation: Option<(Flash, Instant)>,
-}
-
-impl Feedback {
-    fn watch(&mut self, entity: Entity, now: Instant, health: i32) {
-        if let Some((_, since, _)) = self.pending.iter_mut().find(|(e, _, _)| *e == entity) {
-            *since = now;
-            return;
-        }
-        if self.pending.len() == 4 {
-            let oldest = self
-                .pending
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, t, _))| *t)
-                .unwrap()
-                .0;
-            self.pending.swap_remove(oldest);
-        }
-        self.pending.push((entity, now, health));
+pub fn enable(active: bool) {
+    if active {
+        let _ = PULSE.compare_exchange(INACTIVE, 0, Relaxed, Relaxed);
+    } else {
+        PULSE.store(INACTIVE, Relaxed);
     }
+}
 
-    fn check_deaths(&mut self, now: Instant, mut check: impl FnMut(Entity) -> Death) {
-        let mut killed = false;
-        self.pending.retain(|&(entity, since, _)| {
-            if now - since >= Duration::from_secs(2) {
-                return false;
-            }
-            match check(entity) {
-                Death::Pending => true,
-                Death::Player => {
-                    killed = true;
-                    false
-                }
-                Death::OtherOrGone => false,
-            }
+fn publish(slot: &AtomicU64, kind: u32, ms: u64) {
+    if matches!(kind, 1..=4 | 6) {
+        let _ = slot.try_update(Relaxed, Relaxed, |old| {
+            (old != INACTIVE).then_some((ms << 8) | u64::from(kind))
         });
-        if killed {
-            self.confirmation = Some((Flash::Kill, now));
-        }
-    }
-
-    // Called only on the script thread. All queries are read-only; never clear damage history.
-    pub fn sample(&mut self, api: &Natives, now: Instant) -> Flash {
-        // SAFETY: hashes and cell signatures follow the build's native catalog and ViceHook
-        // headers. The aim target output lives across the synchronous native invocation.
-        unsafe {
-            let player = api.call::<2>(PLAYER_PED, &[]).unwrap_or_default();
-            if player != self.player || player == [0; 2] {
-                *self = Self {
-                    player,
-                    ..Self::default()
-                };
-            }
-            if player == [0; 2] {
-                return Flash::Idle;
-            }
-            let flag =
-                |hash, args: &[u64]| api.call::<1>(hash, args).is_some_and(|[v]| v as u32 != 0);
-            let shooting = flag(SHOOTING, &player);
-            if shooting {
-                self.last_shot = Some(now);
-                if let Some((e, hp, false)) = self.target {
-                    self.watch(e, now, hp);
-                }
-            }
-            let recent = self
-                .last_shot
-                .is_some_and(|t| now - t < Duration::from_millis(300));
-            let mut aimed = [0u64; 2];
-            let acquired = api
-                .call::<1>(PLAYER_INDEX, &[])
-                .is_some_and(|[index]| flag(AIM_TARGET, &[index, aimed.as_mut_ptr() as u64]));
-            // Keep the previous target briefly if aim drops on the fatal shot.
-            let target = if acquired && aimed != [0; 2] {
-                Some(aimed)
-            } else {
-                self.target.filter(|_| recent).map(|(e, _, _)| e)
-            };
-            let previous = self.target.take();
-            if let Some(e) = target.filter(|e| {
-                *e != player && flag(EXISTS, e) && flag(IS_PED, e) && !flag(IS_PLAYER, e)
-            }) {
-                if let Some([hp]) = api.call::<1>(HEALTH, &e) {
-                    let hp = hp as i32;
-                    let dead = flag(DEAD, &e);
-                    if shooting && !dead {
-                        self.watch(e, now, hp);
-                    }
-                    if let Some((_, before, false)) =
-                        previous.filter(|(old, _, _)| *old == e && recent)
-                    {
-                        if !dead
-                            && hp < before
-                            && flag(LAST_DAMAGED_BY, &[e[0], e[1], player[0], player[1], 0, 0])
-                        {
-                            self.watch(e, now, before);
-                            if self.display(now) != Flash::Kill {
-                                self.confirmation = Some((Flash::Hit, now));
-                            }
-                        }
-                    }
-                    self.target = Some((e, hp, dead));
-                }
-            }
-            let mut hit = false;
-            for (entity, _, previous_health) in &mut self.pending {
-                if flag(EXISTS, entity) && !flag(DEAD, entity) {
-                    if let Some([hp]) = api.call::<1>(HEALTH, entity) {
-                        let hp = hp as i32;
-                        let credited = hp < *previous_health
-                            && flag(
-                                LAST_DAMAGED_BY,
-                                &[entity[0], entity[1], player[0], player[1], 0, 0],
-                            );
-                        if health_hit(previous_health, hp, credited) {
-                            hit = true;
-                        }
-                    }
-                }
-            }
-            if hit && self.display(now) != Flash::Kill {
-                self.confirmation = Some((Flash::Hit, now));
-            }
-            self.check_deaths(now, |e| {
-                if !flag(EXISTS, &e) {
-                    return Death::OtherOrGone;
-                }
-                if flag(DEAD, &e) {
-                    match api.call::<2>(SOURCE_OF_DEATH, &e) {
-                        Some(killer) if killer == player => return Death::Player,
-                        Some(killer) if killer != [0; 2] => return Death::OtherOrGone,
-                        _ => {}
-                    }
-                }
-                Death::Pending
-            });
-        }
-        self.display(now)
-    }
-
-    fn display(&self, now: Instant) -> Flash {
-        if let Some((event, t)) = self.confirmation {
-            let duration = if event == Flash::Kill { 350 } else { 240 };
-            if now - t < Duration::from_millis(duration) {
-                return event;
-            }
-        }
-        if self
-            .last_shot
-            .is_some_and(|t| now - t < Duration::from_millis(90))
-        {
-            Flash::Shot
-        } else {
-            Flash::Idle
-        }
     }
 }
 
-enum Death {
-    Pending,
-    Player,
-    OtherOrGone,
+fn active_kind(pulse: u64, ms: u64) -> u8 {
+    if pulse != INACTIVE && ms.saturating_sub(pulse >> 8) < 400 {
+        pulse as u8
+    } else {
+        0
+    }
 }
 
-#[test]
-fn health_changes_are_reported_once_and_require_attribution() {
-    let mut hp = 100;
-    assert!(health_hit(&mut hp, 75, true));
-    assert!(!health_hit(&mut hp, 75, true));
-    assert!(!health_hit(&mut hp, 50, false));
-    assert!(!health_hit(&mut hp, 75, true));
-    assert!(health_hit(&mut hp, 50, true));
+pub fn kind() -> u8 {
+    active_kind(PULSE.load(Relaxed), millis())
 }
 
-#[test]
-fn confirmation_outlasts_shot_without_sticking() {
-    let now = Instant::now();
-    let mut state = Feedback {
-        last_shot: Some(now),
-        ..Feedback::default()
-    };
-    assert_eq!(state.display(now), Flash::Shot);
-    state.confirmation = Some((Flash::Kill, now));
-    assert_eq!(state.display(now + Duration::from_millis(100)), Flash::Kill);
-    assert_eq!(state.display(now + Duration::from_millis(350)), Flash::Idle);
-}
-
-#[test]
-fn delayed_attribution_survives_switch_and_confirms_only_once() {
-    let now = Instant::now();
-    let mut feedback = Feedback::default();
-    feedback.watch([1, 0], now, 100);
-    feedback.watch([2, 0], now, 100);
-    feedback.check_deaths(now, |_| Death::Pending);
-    let later = now + Duration::from_millis(650);
-    feedback.check_deaths(later, |e| {
-        if e == [1, 0] {
-            Death::Player
-        } else {
-            Death::OtherOrGone
+unsafe extern "win64" fn resolve(mgr: *const u8) -> u32 {
+    // The host initializes out_original before enabling the link.
+    let next: unsafe extern "win64" fn(*const u8) -> u32 =
+        std::mem::transmute(RESOLVER_NEXT.load(Acquire));
+    let result = next(mgr);
+    let _ = std::panic::catch_unwind(|| {
+        if result != 0 {
+            publish(&PULSE, result, millis());
         }
     });
-    assert_eq!(feedback.display(later), Flash::Kill);
-    feedback.check_deaths(later, |_| panic!("resolved targets must not retrigger"));
-    assert_eq!(
-        feedback.display(later + Duration::from_secs(1)),
-        Flash::Idle
+    result
+}
+
+unsafe extern "win64" fn sync(elem: *mut u8, handle: usize) {
+    let _ = std::panic::catch_unwind(|| {
+        if !elem.is_null() && UI_FALLBACK.load(Relaxed) {
+            // Sample under the view lock before the original consumes the dirty mask.
+            let word = |offset| elem.add(offset).cast::<u32>().read_unaligned();
+            let marker = word(0x184);
+            if word(0x14c) & (1 << 18) != 0 && marker != 0 {
+                publish(&PULSE, marker, millis());
+            }
+        }
+    });
+    let next: unsafe extern "win64" fn(*mut u8, usize) =
+        std::mem::transmute(SYNC_NEXT.load(Acquire));
+    next(elem, handle);
+}
+
+pub fn install(host: Host) -> [Option<u64>; 2] {
+    let api = host.raw().detours;
+    let link = |rva, bytes: &[u8], callback, next: &AtomicUsize| {
+        let desc = DetourDesc {
+            size: DetourDesc::SIZE_V1_6,
+            flags: 0,
+            target: host.title_base() + rva,
+            expected: bytes.as_ptr(),
+            expected_len: bytes.len(),
+            detour: callback,
+            out_original: next.as_ptr(),
+        };
+        let mut handle = 0;
+        let status = unsafe { (api.install)(api.ctx, &desc, &mut handle) };
+        if status == HOOK_OK {
+            Some(handle)
+        } else {
+            host.log(
+                pengvin_mod::LogLevel::Warn,
+                &format!("reticle hook {rva:#x} refused (status {status})"),
+            );
+            None
+        }
+    };
+    let resolver = link(
+        RESOLVER,
+        &RESOLVER_BYTES,
+        resolve as *const () as usize,
+        &RESOLVER_NEXT,
     );
+    UI_FALLBACK.store(resolver.is_none(), Relaxed);
+    let ui = link(SYNC, &SYNC_BYTES, sync as *const () as usize, &SYNC_NEXT);
+    let mode = match (resolver.is_some(), ui.is_some()) {
+        (true, true) => "resolver with UI fallback",
+        (true, false) => "resolver only",
+        (false, true) => "UI only (consecutive identical pulses may merge)",
+        (false, false) => "unavailable (white firing ring only)",
+    };
+    host.log(
+        pengvin_mod::LogLevel::Info,
+        &format!("stock reticle feedback: {mode}"),
+    );
+    [resolver, ui]
 }
 
 #[test]
-fn uncredited_and_expired_targets_do_not_flash() {
-    let now = Instant::now();
-    let mut feedback = Feedback::default();
-    feedback.watch([1, 0], now, 100);
-    feedback.check_deaths(now, |_| Death::OtherOrGone);
-    feedback.watch([2, 0], now, 100);
-    let later = now + Duration::from_secs(2);
-    feedback.check_deaths(later, |_| panic!("expired target was queried"));
-    assert_eq!(feedback.display(later), Flash::Idle);
+fn consecutive_pulses_refresh_and_inactive_events_do_not_replay() {
+    let slot = AtomicU64::new(0);
+    let read = |ms| active_kind(slot.load(Relaxed), ms);
+    publish(&slot, 1, 100);
+    publish(&slot, 1, 116);
+    publish(&slot, 0, 132);
+    assert_eq!(read(515), 1);
+    assert_eq!(read(516), 0);
+    for kind in [2, 3, 4, 6] {
+        publish(&slot, kind, 520);
+        assert_eq!(read(520), kind as u8);
+    }
+    slot.store(INACTIVE, Relaxed);
+    publish(&slot, 4, 521);
+    assert_eq!(read(521), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn observers_forward_arguments_and_preserve_chain_results() {
+    unsafe extern "win64" fn next_resolve(mgr: *const u8) -> u32 {
+        u32::from(mgr.read())
+    }
+    unsafe extern "win64" fn next_sync(elem: *mut u8, handle: usize) {
+        // Stand-in for the downstream UI consuming the dirty fields.
+        elem.add(0x14c).cast::<u32>().write_unaligned(handle as u32);
+    }
+    RESOLVER_NEXT.store(next_resolve as *const () as usize, Release);
+    SYNC_NEXT.store(next_sync as *const () as usize, Release);
+    let marker = 6u8;
+    let mut elem = [0u8; 0x198];
+    elem[0x184] = marker;
+    elem[0x14e] = 4;
+    unsafe {
+        assert_eq!(resolve(&marker), 6);
+        assert_eq!(resolve(&marker), 6);
+        sync(elem.as_mut_ptr(), 0x42);
+    }
+    assert_eq!(elem[0x14c..0x150], [0x42, 0, 0, 0]);
+    enable(true);
+    elem[0x14e] = 4;
+    unsafe { sync(elem.as_mut_ptr(), 0) };
+    assert_eq!(kind(), 0); // No double publication when the resolver is available.
+    UI_FALLBACK.store(true, Relaxed);
+    unsafe { sync(elem.as_mut_ptr(), 0) };
+    assert_eq!(kind(), 0); // No dirty marker.
+    elem[0x14e] = 4;
+    unsafe { sync(elem.as_mut_ptr(), 0) };
+    assert_eq!(PULSE.load(Relaxed) as u8, 6);
+    UI_FALLBACK.store(false, Relaxed);
+    enable(false);
 }

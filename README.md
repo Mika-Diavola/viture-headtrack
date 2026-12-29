@@ -2,7 +2,7 @@
   <img src="icon.png" alt="viture-headtrack" width="240" />
 </p>
 
-# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.5.5)
+# VITURE Headtracking Mod for PengVIn (`viture-headtrack` v0.6.0)
 
 Linux head-tracking mod for **PengVIn** (title build `1.0.2.1`) using **VITURE One** and **VITURE Pro** XR glasses.
 
@@ -20,19 +20,18 @@ Written in Rust (`libviture_headtrack.so`), this mod hooks the in-game camera, a
 
 ## Release Artifact
 
-Install from PengVIn's Mod Browser or download the archive from this repository's Releases page.
+Install from PengVIn's Mod Browser or download the archive from this repository's Releases page. PengVIn ABI 1.6 or newer is required.
 
 | Field | Value |
 |---|---|
-| **Archive** | `viture-headtrack-v0.5.5.tar.gz` |
-| **SHA-256** | Listed in the GitHub Release notes |
+| **Archive** | `viture-headtrack-v0.6.0.tar.gz` |
 | **Mod binary** | `libviture_headtrack.so` (`x86_64` Linux) |
 
 **Upgrading from 0.3.x:** Your existing SDK bridge and `bridge.conf` can be reused. v0.5.0 stops the managed bridge when it detects XRLinuxDriver taking over a VITURE device, even if tracking was already running. It also keeps the UDP relay retry scheduled if the relay reports ready and then immediately exits.
 
 **v0.5.1:** Source builds use Rust `1.100.1`, matching PengVIn so the Mod Browser can reuse its installed toolchain. Tracking behavior is unchanged from v0.5.0.
 
-**v0.5.5 — Experimental floating aim marker:** The optional marker reacts to firing and attempts to show NPC wounds in yellow and kills in red. **Its feedback is not fully reliable:** it can miss or misreport hit and kill states, particularly when switching targets quickly. Keep the stock reticle visible to see the game's own feedback. The ring estimates aim direction, not bullet impact.
+**v0.6.0 — Enhanced experimental floating aim marker:** The ring now reads the title's own hit-marker outcomes to drive its feedback colors instead of guessing from NPC health and damage attribution. It remains experimental: some stock reticle states and animations are not reproduced, and exact parity in every situation is not guaranteed. The stock reticle stays visible. The ring estimates aim direction, not bullet impact.
 
 ### Archive Contents
 
@@ -118,17 +117,17 @@ If any command says `command not found`, run the line for your Linux distro and 
 
 > **Recommended:** Install **VITURE Headtrack** directly from **PengVIn's Mod Browser** and enable it—then skip to **Step 4**. The commands below are only for manual/offline installs.
 
-Assuming you downloaded `viture-headtrack-v0.5.5.tar.gz` into `~/Downloads`:
+Assuming you copied `viture-headtrack-v0.6.0.tar.gz` into `~/Downloads`:
 
 1. Compare the checksum with the one in the release notes:
    ```bash
    cd ~/Downloads
-   sha256sum viture-headtrack-v0.5.5.tar.gz
+   sha256sum viture-headtrack-v0.6.0.tar.gz
    ```
 2. Extract it into PengVIn's mods folder *(manual/offline fallback only)*:
    ```bash
    mkdir -p ~/.local/share/PengVIn/mods
-   tar -xzf ~/Downloads/viture-headtrack-v0.5.5.tar.gz -C ~/.local/share/PengVIn/mods/
+   tar -xzf ~/Downloads/viture-headtrack-v0.6.0.tar.gz -C ~/.local/share/PengVIn/mods/
    ```
    *(In a graphical file manager, press `Ctrl+H` to view hidden folders like `.local`.)*
 3. Check that there are **no older duplicate** `Viture-Headtracking` or `Viture-Headtracking-Test` folders sitting next to it:
@@ -279,7 +278,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 
 - **Exact game build:** Only supports **title build `1.0.2.1`**.
 - **Weapon aiming:** Head tracking pauses while the game is using its aim camera, so the reticle and shots use the same view. Tracking resumes when you leave aim mode. Use your normal aim controls while aiming.
-- **Experimental floating aim marker (off by default):** In third-person aim, turn your head beyond the deadzone to see the original aim direction. The white ring expands on fire, flashes yellow when an aimed NPC loses health and the player is the last damage source, and flashes red on an observed death attributed to the player after firing. After firing it watches up to four recently aimed NPCs for health changes and deaths for two seconds while floating aim stays active; a first-frame kill, a different NPC hit by the shot, or armor-only damage can go unmarked. The ring estimates direction, not impact position. The stock reticle remains visible. First-person aim, narrow zooms, and the deadzone retain their previous behavior.
+- **Experimental floating aim marker (off by default):** The ring estimates original aim direction, not impact position. Hit colors follow title HUD outcomes rather than NPC health guesses, but the colors do not prove an NPC died and exact stock animation, target tint, bloom, and the defensive X are not reproduced. Both reticles remain visible. If the main feedback hook is unavailable, the UI fallback may miss consecutive identical hits; if neither observer can be installed, the ring has no hit-color feedback.
 
 - **Keepalive behavior:** While still, the bridge sends a pose update at least every 4th IMU callback so the connection stays alive.
 - **Prebuilt `.so` compatibility:** `libviture_headtrack.so` was compiled on `x86_64` Bazzite. Older Linux distributions with an older `glibc` (or different PengVIn ABI) may need to rebuild it from source.
@@ -291,7 +290,7 @@ If you store `viture_udp_bridge` or `viture_one_linux_sdk_1.0.7/libs` somewhere 
 If your distro fails to load the prebuilt `libviture_headtrack.so` (for example due to a `glibc` version mismatch), or if you edit `src/`:
 
 ```bash
-git clone --branch v0.5.5 https://github.com/Mika-Diavola/viture-headtrack.git
+git clone --branch v0.6.0 https://github.com/Mika-Diavola/viture-headtrack.git
 cd viture-headtrack
 cargo build --release --locked
 cp target/release/libviture_headtrack.so ~/.local/share/PengVIn/mods/viture-headtrack/libviture_headtrack.so

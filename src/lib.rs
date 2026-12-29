@@ -60,6 +60,15 @@ const FINAL_SET: usize = 0x05DB_2BD0;
 static VIEW: View = View::new();
 static RECENTER: AtomicBool = AtomicBool::new(false);
 
+// Map the title's hitmarker outcomes to ring colors.
+fn hit_color(kind: u8) -> [f32; 4] {
+    match kind {
+        2 | 3 | 6 => [1.0, 0.18, 0.12, 1.0],
+        4 => [1.0, 0.84, 0.1, 1.0],
+        _ => [1.0; 4],
+    }
+}
+
 unsafe extern "C" fn on_recenter(_user: usize, _id: ActionId) {
     let _ = std::panic::catch_unwind(|| {
         RECENTER.store(true, Release);
@@ -97,7 +106,7 @@ impl Options {
             floating_aim_marker: flag(
                 "floating_aim_marker",
                 "Experimental floating aim marker",
-                "Keep limited head tracking during third-person aim and draw a white marker outside the deadzone",
+                "Keep limited head tracking during third-person aim; the floating marker follows stock hit feedback",
                 false,
             ),
         }
@@ -126,7 +135,8 @@ impl Options {
 }
 
 struct State {
-    feedback: feedback::Feedback,
+    feedback_hooks: [Option<u64>; 2],
+    last_shot: Option<Instant>,
     link: Option<Link>,
     options: Option<Options>,
     bridge_config: BridgeConfig,
@@ -145,7 +155,7 @@ struct State {
 }
 
 pub struct VitureHeadtrack {
-    flash: std::sync::atomic::AtomicU8,
+    firing: AtomicBool,
     host: Host,
     state: Mutex<State>,
 }
@@ -177,7 +187,7 @@ impl VitureHeadtrack {
     /// Stages both hooks, or says why the mod cannot run. Nothing stays staged after an error.
     fn hook(host: Host) -> Result<(), String> {
         let base = host.title_base();
-        if base == 0 || host.title_timestamp() != TIMESTAMP {
+        if base == 0 || host.title_timestamp() != TIMESTAMP || host.title_image_size() != 0x0B06D000 {
             return Err(format!("this needs build 1.0.2.1 of the title; found build {:#x}", host.title_timestamp()));
         }
         let holds = |rva: usize, code: &[u8]| {
@@ -284,7 +294,8 @@ impl NativeMod for VitureHeadtrack {
         let bridge_config = BridgeConfig::resolve(Path::new(host.data_dir()));
         let now = Instant::now();
         let state = State {
-            feedback: feedback::Feedback::default(),
+            feedback_hooks: [None; 2],
+            last_shot: None,
             link: None,
             options: None,
             bridge_config,
@@ -301,11 +312,12 @@ impl NativeMod for VitureHeadtrack {
             heard: false,
             connected: false,
         };
-        Ok(Self { host, state: Mutex::new(state), flash: Default::default() })
+        Ok(Self { host, state: Mutex::new(state), firing: AtomicBool::new(false) })
     }
 
     fn register(&self, host: Host) -> Result<(), String> {
         Self::hook(host)?;
+        let feedback_hooks = feedback::install(host);
         let recenter = host
             .actions()
             .action("viture.recenter", "Recenter head tracking")
@@ -321,6 +333,7 @@ impl NativeMod for VitureHeadtrack {
         let now = Instant::now();
         let mut state = self.state();
         state.options = Some(options);
+        state.feedback_hooks = feedback_hooks;
         if link.as_ref().is_some_and(|l| !l.relay_running()) {
             state.relay_retry.on_failed(now);
         }
@@ -335,7 +348,8 @@ impl NativeMod for VitureHeadtrack {
         let mut state = self.state();
         let now = Instant::now();
         let State {
-            feedback,
+            feedback_hooks,
+            last_shot,
             link,
             options,
             bridge_config,
@@ -518,13 +532,22 @@ impl NativeMod for VitureHeadtrack {
         let floating_aim = aiming && !first_person_aim
             && options.floating_aim_marker.is_some_and(|id| self.host.config().get_bool(id));
         let aim_scale = floating_aim.then(|| self.aim_projection_scale()).flatten();
-        let flash = if aim_scale.is_some() && pose.is_some() {
-            feedback.sample(&self.host.natives(), now)
+        let active = aim_scale.is_some() && pose.is_some();
+        feedback::enable(active && feedback_hooks.iter().any(Option::is_some));
+        if active {
+            // Build 1.0.2.1: PLAYER_PED_ID returns a two-cell entity reference.
+            let api = self.host.natives();
+            let shooting = unsafe {
+                api.call::<2>(0x6471F11FF69D8A77, &[]).filter(|p| *p != [0; 2])
+                    .and_then(|p| api.call::<1>(0x32F80E5ECB9E97D7, &p))
+            };
+            if shooting.is_some_and(|[v]| v as u32 != 0) {
+                *last_shot = Some(now);
+            }
         } else {
-            *feedback = feedback::Feedback::default();
-            feedback::Flash::Idle
-        };
-        self.flash.store(flash as u8, Release);
+            *last_shot = None;
+        }
+        self.firing.store(last_shot.is_some_and(|t| now - t < Duration::from_millis(90)), Release);
         VIEW.set_aim_projection(aim_scale);
         if !player_ready || (aiming && aim_scale.is_none()) {
             tracker.rest();
@@ -549,13 +572,11 @@ impl NativeMod for VitureHeadtrack {
         let half_height = surface.height * 0.5;
         let x = surface.width * 0.5 + x * half_height;
         let y = half_height - y * half_height;
-        use feedback::Flash;
-        let (radius, color) = match self.flash.load(Acquire) {
-            f if f == Flash::Kill as u8 => (7.0, [1.0, 0.18, 0.12, 1.0]),
-            f if f == Flash::Hit as u8 => (6.0, [1.0, 0.84, 0.1, 1.0]),
-            f if f == Flash::Shot as u8 => (7.0, [1.0; 4]),
-            _ => (5.0, [1.0; 4]),
-        };
+        let kind = feedback::kind();
+        let radius = if kind == 4 || self.firing.load(Acquire) { 7.0 }
+            else if kind != 0 { 6.0 }
+            else { 5.0 };
+        let color = hit_color(kind);
         let margin = radius + 1.5;
         if (margin..=surface.width - margin).contains(&x) && (margin..=surface.height - margin).contains(&y) {
             surface.circle(x, y, radius, [0.0, 0.0, 0.0, 0.9], 3.0);
@@ -566,9 +587,27 @@ impl NativeMod for VitureHeadtrack {
     fn shutdown(&self) {
         VIEW.set_aim_projection(None);
         VIEW.set(Angles::ZERO);
-        let link = self.state().link.take();
+        feedback::enable(false);
+        let mut state = self.state();
+        let api = self.host.raw().detours;
+        for handle in std::mem::take(&mut state.feedback_hooks).into_iter().flatten() {
+            unsafe { (api.remove)(api.ctx, handle) };
+        }
+        let link = state.link.take();
         drop(link);
     }
 }
 
 declare_mod!(VitureHeadtrack);
+
+#[test]
+fn observed_feedback_colors_remain_distinct() {
+    assert_eq!(hit_color(1), [1.0; 4]);
+    assert_eq!(hit_color(2), [1.0, 0.18, 0.12, 1.0]);
+    assert_eq!(hit_color(6), [1.0, 0.18, 0.12, 1.0]);
+    assert_eq!(hit_color(3), [1.0, 0.18, 0.12, 1.0]);
+    assert_eq!(hit_color(4), [1.0, 0.84, 0.1, 1.0]);
+    for unknown in [0, 5] {
+        assert_eq!(hit_color(unknown), [1.0; 4]);
+    }
+}
