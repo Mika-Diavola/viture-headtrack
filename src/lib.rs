@@ -1,6 +1,7 @@
 //! Turns the title's camera with the wearer's head: poses from a VITURE bridge ([`link`]), followed
 //! and scaled on the script thread ([`math`]), applied where the title builds its view ([`view`]).
 
+mod feedback;
 mod link;
 mod math;
 mod view;
@@ -125,6 +126,7 @@ impl Options {
 }
 
 struct State {
+    feedback: feedback::Feedback,
     link: Option<Link>,
     options: Option<Options>,
     bridge_config: BridgeConfig,
@@ -143,6 +145,7 @@ struct State {
 }
 
 pub struct VitureHeadtrack {
+    flash: std::sync::atomic::AtomicU8,
     host: Host,
     state: Mutex<State>,
 }
@@ -281,6 +284,7 @@ impl NativeMod for VitureHeadtrack {
         let bridge_config = BridgeConfig::resolve(Path::new(host.data_dir()));
         let now = Instant::now();
         let state = State {
+            feedback: feedback::Feedback::default(),
             link: None,
             options: None,
             bridge_config,
@@ -297,7 +301,7 @@ impl NativeMod for VitureHeadtrack {
             heard: false,
             connected: false,
         };
-        Ok(Self { host, state: Mutex::new(state) })
+        Ok(Self { host, state: Mutex::new(state), flash: Default::default() })
     }
 
     fn register(&self, host: Host) -> Result<(), String> {
@@ -331,6 +335,7 @@ impl NativeMod for VitureHeadtrack {
         let mut state = self.state();
         let now = Instant::now();
         let State {
+            feedback,
             link,
             options,
             bridge_config,
@@ -513,6 +518,13 @@ impl NativeMod for VitureHeadtrack {
         let floating_aim = aiming && !first_person_aim
             && options.floating_aim_marker.is_some_and(|id| self.host.config().get_bool(id));
         let aim_scale = floating_aim.then(|| self.aim_projection_scale()).flatten();
+        let flash = if aim_scale.is_some() && pose.is_some() {
+            feedback.sample(&self.host.natives(), now)
+        } else {
+            *feedback = feedback::Feedback::default();
+            feedback::Flash::Idle
+        };
+        self.flash.store(flash as u8, Release);
         VIEW.set_aim_projection(aim_scale);
         if !player_ready || (aiming && aim_scale.is_none()) {
             tracker.rest();
@@ -537,9 +549,17 @@ impl NativeMod for VitureHeadtrack {
         let half_height = surface.height * 0.5;
         let x = surface.width * 0.5 + x * half_height;
         let y = half_height - y * half_height;
-        if (6.0..=surface.width - 6.0).contains(&x) && (6.0..=surface.height - 6.0).contains(&y) {
-            surface.circle(x, y, 5.0, [0.0, 0.0, 0.0, 0.9], 2.5);
-            surface.circle(x, y, 5.0, [1.0, 1.0, 1.0, 1.0], 1.2);
+        use feedback::Flash;
+        let (radius, color) = match self.flash.load(Acquire) {
+            f if f == Flash::Kill as u8 => (7.0, [1.0, 0.18, 0.12, 1.0]),
+            f if f == Flash::Hit as u8 => (6.0, [1.0, 0.84, 0.1, 1.0]),
+            f if f == Flash::Shot as u8 => (7.0, [1.0; 4]),
+            _ => (5.0, [1.0; 4]),
+        };
+        let margin = radius + 1.5;
+        if (margin..=surface.width - margin).contains(&x) && (margin..=surface.height - margin).contains(&y) {
+            surface.circle(x, y, radius, [0.0, 0.0, 0.0, 0.9], 3.0);
+            surface.circle(x, y, radius, color, 1.5);
         }
     }
 

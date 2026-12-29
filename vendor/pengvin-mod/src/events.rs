@@ -78,25 +78,32 @@ pub struct FileWatcher {
     pub on_close: Option<unsafe extern "C" fn(usize, u64)>,
     /// `(user, token, read) -> ReadPlan`: runs before a read of a claimed file.
     pub before_read: Option<unsafe extern "C" fn(usize, u64, *const ReadInfo) -> ReadPlan>,
-    /// `(user, token, read, out, out_len, filled, cookie) -> bytes served or -1 to fail`.
+    /// `(user, token, read, out, out_len, filled, cookie) -> bytes served or -1 to fail`. A failed
+    /// [`PATH_READFILE`] read gives the title the file's own bytes.
     pub after_read: Option<
         unsafe extern "C" fn(usize, u64, *const ReadInfo, *mut u8, usize, usize, u64) -> i64,
     >,
+    /// ABI v1.6, read when `size` covers it. `(user, token, object)`: once per DirectStorage open
+    /// of a claimed file, with the file object the title gets back, on the opening thread.
+    pub on_object: Option<unsafe extern "C" fn(usize, u64, usize)>,
 }
 
 impl FileWatcher {
     /// Minimum `size` accepted by an ABI v1 host.
     pub const SIZE_V1: u32 = 40;
+    /// The `size` that carries `on_object`.
+    pub const SIZE_V1_6: u32 = 48;
 }
 
 impl Default for FileWatcher {
     fn default() -> Self {
         Self {
-            size: Self::SIZE_V1,
+            size: Self::SIZE_V1_6,
             on_open: None,
             on_close: None,
             before_read: None,
             after_read: None,
+            on_object: None,
         }
     }
 }
